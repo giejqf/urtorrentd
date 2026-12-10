@@ -93,8 +93,31 @@ async fn one_tracker_or_one_host_is_reannounced_alone() {
     until("a's second announce", || ca.load(Ordering::SeqCst) >= 2).await;
     assert_eq!(cb.load(Ordering::SeqCst), 1, "b is left alone");
 
-    // Both hosts' replies: the interval asked for, and how fast.
-    let hosts = t.get("/api/v1/torrents/trackers").await;
+    // Both hosts' replies: the interval asked for, and how fast (poll until
+    // the daemon's event pump records the latest TrackerReply events).
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let hosts = loop {
+        let hosts = t.get("/api/v1/torrents/trackers").await;
+        let ready = ["127.0.0.1", "127.0.0.2"].iter().all(|name| {
+            hosts
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["host"] == *name)
+                .is_some_and(|row| {
+                    row["interval"] == 1800
+                        && row["response_time"].as_f64().is_some_and(|x| x < 5.0)
+                })
+        });
+        if ready {
+            break hosts;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for tracker replies: {hosts}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
     for name in ["127.0.0.1", "127.0.0.2"] {
         let row = hosts
             .as_array()

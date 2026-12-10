@@ -84,9 +84,9 @@ impl WebUi {
         match self {
             #[cfg(feature = "web-ui")]
             WebUi::Embedded => embedded::FILES
-                .iter()
-                .find(|(p, _)| *p == rel)
-                .map(|(_, bytes)| Cow::Borrowed(*bytes)),
+                .binary_search_by_key(&rel, |(p, _)| *p)
+                .ok()
+                .map(|i| Cow::Borrowed(embedded::FILES[i].1)),
             WebUi::Dir(root) => {
                 let root = root.clone();
                 let path = root.join(rel);

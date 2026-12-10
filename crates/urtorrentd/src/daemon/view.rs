@@ -360,6 +360,7 @@ impl Daemon {
             let running = matches!(s.state, L::FetchingMetadata | L::Downloading | L::Seeding);
             let working = s.working_tracker.as_deref().and_then(tracker_host);
             let mut seen: Vec<String> = Vec::new();
+            let mut failing_seen: Vec<String> = Vec::new();
             for url in e.tracker_urls.iter().flatten() {
                 let Some(host) = tracker_host(url) else {
                     continue;
@@ -384,7 +385,7 @@ impl Daemon {
                     times.push(r.response_time);
                 }
                 if !seen.contains(&host) {
-                    seen.push(host);
+                    seen.push(host.clone());
                     h.torrents += 1;
                     h.private += u32::from(s.private);
                     h.working += u32::from(works);
@@ -392,7 +393,8 @@ impl Daemon {
                 let Some(f) = e.tracker_failures.get(url).filter(|_| running && !works) else {
                     continue;
                 };
-                if !h.failing.contains(&hash) {
+                if !failing_seen.contains(&host) {
+                    failing_seen.push(host);
                     h.failing.push(hash.clone());
                 }
                 h.fails = h.fails.max(f.fails);

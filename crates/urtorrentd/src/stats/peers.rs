@@ -165,10 +165,11 @@ impl Dim {
     }
 }
 
-/// A connection as last observed.
+/// A connection as last observed (timestamps are monotonic seconds since
+/// `Acc::epoch`, so wall-clock adjustments cannot forge a reconnect).
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Conn {
-    start: u64,
+    start: i64,
     downloaded: u64,
     uploaded: u64,
     closed_at: Option<u64>,
@@ -184,13 +185,16 @@ impl Acc {
     fn account(
         &mut self,
         t: u64,
+        mono: u64,
         hash: InfoHash,
         p: &PeerSample,
         closed: bool,
         locate: &dyn Fn(IpAddr) -> Location,
     ) {
-        let start = t.saturating_sub(p.connected_for);
-        let since = self.since;
+        let start = i64::try_from(mono)
+            .unwrap_or(i64::MAX)
+            .saturating_sub(i64::try_from(p.connected_for).unwrap_or(i64::MAX));
+        let since = self.since_mono;
         let conns = self.conns.entry(hash).or_default();
         let (base, start) = match conns.get(&p.addr) {
             Some(c) if start.abs_diff(c.start) <= SAME => {
@@ -198,12 +202,18 @@ impl Acc {
                     // Sampled before it closed, handled after.
                     return;
                 }
-                ((c.downloaded, c.uploaded), c.start)
+                if p.downloaded < c.downloaded || p.uploaded < c.uploaded {
+                    // Counters dropped on a live address: a quick reconnect
+                    // whose close event was not observed before the new peer.
+                    ((0, 0), start)
+                } else {
+                    ((c.downloaded, c.uploaded), c.start)
+                }
             }
             // A sample of an earlier connection from this address.
             Some(c) if start < c.start => return,
             // Connected before recording started: a baseline only.
-            _ if start + SAME < since => ((p.downloaded, p.uploaded), start),
+            _ if start.saturating_add(SAME as i64) < since => ((p.downloaded, p.uploaded), start),
             _ => ((0, 0), start),
         };
         let down = p.downloaded.saturating_sub(base.0);
@@ -214,7 +224,7 @@ impl Acc {
                 start,
                 downloaded: p.downloaded.max(base.0),
                 uploaded: p.uploaded.max(base.1),
-                closed_at: closed.then_some(t),
+                closed_at: closed.then_some(mono),
                 missing_since: None,
             },
         );
@@ -262,16 +272,10 @@ impl Acc {
         ];
         for step in [StatsStep::Hour, StatsStep::Day] {
             let bucket = step.start(t);
-            let first = self
-                .counted
-                .entry((hash, step, bucket))
-                .or_default()
-                .insert(ip);
             for (dim, key) in &keys {
-                let e = self
-                    .peer_traffic
-                    .entry((hash, step, bucket, *dim, key.clone()))
-                    .or_default();
+                let peer_key = (hash, step, bucket, *dim, key.clone());
+                let first = self.counted.entry(peer_key.clone()).or_default().insert(ip);
+                let e = self.peer_traffic.entry(peer_key).or_default();
                 e.downloaded = e.downloaded.saturating_add(down);
                 e.uploaded = e.uploaded.saturating_add(up);
                 if first {
@@ -283,14 +287,14 @@ impl Acc {
 
     /// Forget closed and vanished connections after [`GRACE`], and the
     /// address sets of buckets that are over.
-    pub(super) fn tidy_peers(&mut self, now: u64) {
-        let old = |at: Option<u64>| at.is_some_and(|at| at + GRACE < now);
+    pub(super) fn tidy_peers(&mut self, now: u64, mono: u64) {
+        let old = |at: Option<u64>| at.is_some_and(|at| at.saturating_add(GRACE) < mono);
         self.conns.retain(|_, conns| {
             conns.retain(|_, c| !old(c.closed_at) && !old(c.missing_since));
             !conns.is_empty()
         });
         self.counted
-            .retain(|(_, step, bucket), _| *bucket >= step.start(now));
+            .retain(|(_, step, bucket, _, _), _| *bucket >= step.start(now));
     }
 }
 
@@ -315,18 +319,30 @@ impl Stats {
         locate: &dyn Fn(IpAddr) -> Location,
     ) {
         let mut a = self.acc();
+        let mono = a.mono_now();
+        Self::observe_peers_at(&mut a, t, mono, hash, peers, locate);
+    }
+
+    fn observe_peers_at(
+        a: &mut Acc,
+        t: u64,
+        mono: u64,
+        hash: InfoHash,
+        peers: &[PeerSample],
+        locate: &dyn Fn(IpAddr) -> Location,
+    ) {
         // Not recording, or removed while the sample was taken.
         if a.period.is_none() || !a.seen.contains_key(&hash) {
             return;
         }
         for p in peers {
-            a.account(t, hash, p, false, locate);
+            a.account(t, mono, hash, p, false, locate);
         }
         if let Some(conns) = a.conns.get_mut(&hash) {
             let present: HashSet<SocketAddr> = peers.iter().map(|p| p.addr).collect();
             for (addr, c) in conns.iter_mut() {
                 if c.closed_at.is_none() && !present.contains(addr) {
-                    c.missing_since.get_or_insert(t);
+                    c.missing_since.get_or_insert(mono);
                 }
             }
         }
@@ -341,8 +357,9 @@ impl Stats {
         locate: &dyn Fn(IpAddr) -> Location,
     ) {
         let mut a = self.acc();
+        let mono = a.mono_now();
         if a.period.is_some() {
-            a.account(t, hash, p, true, locate);
+            a.account(t, mono, hash, p, true, locate);
         }
     }
 }
@@ -437,16 +454,26 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = Stats::open(dir.path(), true, 1_000).unwrap();
         s.acc().seen.insert(H, Default::default());
+        let obs = |t: u64, mono: u64, h: InfoHash, peers: &[PeerSample]| {
+            let mut a = s.acc();
+            Stats::observe_peers_at(&mut a, t, mono, h, peers, &loc);
+        };
+        let close = |t: u64, mono: u64, h: InfoHash, p: &PeerSample| {
+            let mut a = s.acc();
+            a.account(t, mono, h, p, true, &loc);
+        };
         // Sampled twice, then closed: 100 up in all.
-        s.observe_peers(1_010, H, &[sample("10.0.0.1:6881", 0, 40, 5)], &loc);
-        s.observe_peers(1_020, H, &[sample("10.0.0.1:6881", 0, 70, 15)], &loc);
-        s.peer_closed(1_025, H, &sample("10.0.0.1:6881", 0, 100, 20), &loc);
+        obs(1_010, 10, H, &[sample("10.0.0.1:6881", 0, 40, 5)]);
+        // Even if the wall clock steps backward by 100 s, monotonic time keeps
+        // the connection identity intact so nothing counts twice.
+        obs(920, 20, H, &[sample("10.0.0.1:6881", 0, 70, 15)]);
+        close(1_025, 25, H, &sample("10.0.0.1:6881", 0, 100, 20));
         // A sample taken before the close, handled after it: ignored.
-        s.observe_peers(1_026, H, &[sample("10.0.0.1:6881", 0, 90, 21)], &loc);
+        obs(1_026, 26, H, &[sample("10.0.0.1:6881", 0, 90, 21)]);
         // A new connection from the same address counts from zero.
-        s.observe_peers(1_060, H, &[sample("10.0.0.1:6881", 5, 10, 3)], &loc);
+        obs(1_060, 60, H, &[sample("10.0.0.1:6881", 5, 10, 3)]);
         // A connection that was never sampled closes: all of it counts.
-        s.peer_closed(1_070, H, &sample("10.0.0.2:6881", 0, 30, 8), &loc);
+        close(1_070, 70, H, &sample("10.0.0.2:6881", 0, 30, 8));
         let t = country_totals(&s);
         assert_eq!(t["NZ"], (5, 110, 1), "one address, counted once per bucket");
         assert_eq!(t["AU"], (0, 30, 1));
@@ -458,13 +485,40 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = Stats::open(dir.path(), true, 1_000).unwrap();
         s.acc().seen.insert(H, Default::default());
-        // Up for 100 s when first seen at 1 010: it predates the period.
-        s.observe_peers(1_010, H, &[sample("10.0.0.1:6881", 0, 500, 100)], &loc);
-        s.observe_peers(1_020, H, &[sample("10.0.0.1:6881", 0, 520, 110)], &loc);
+        // Up for 100 s when first seen at mono = 10: it predates the period.
+        {
+            let mut a = s.acc();
+            Stats::observe_peers_at(
+                &mut a,
+                1_010,
+                10,
+                H,
+                &[sample("10.0.0.1:6881", 0, 500, 100)],
+                &loc,
+            );
+            Stats::observe_peers_at(
+                &mut a,
+                1_020,
+                20,
+                H,
+                &[sample("10.0.0.1:6881", 0, 520, 110)],
+                &loc,
+            );
+        }
         assert_eq!(country_totals(&s)["NZ"], (0, 20, 1));
         // A torrent that is not observed (removed) is not sampled.
         let other: InfoHash = [8; 20];
-        s.observe_peers(1_030, other, &[sample("10.0.0.3:6881", 0, 9, 1)], &loc);
+        {
+            let mut a = s.acc();
+            Stats::observe_peers_at(
+                &mut a,
+                1_030,
+                30,
+                other,
+                &[sample("10.0.0.3:6881", 0, 9, 1)],
+                &loc,
+            );
+        }
         assert!(!country_totals(&s).contains_key("AU"));
     }
 
@@ -473,11 +527,53 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = Stats::open(dir.path(), true, 1_000).unwrap();
         s.acc().seen.insert(H, Default::default());
-        s.observe_peers(1_010, H, &[sample("10.0.0.1:6881", 0, 40, 5)], &loc);
-        s.observe_peers(1_020, H, &[], &loc);
-        s.acc().tidy_peers(1_100);
-        assert_eq!(s.acc().conns[&H].len(), 1);
-        s.acc().tidy_peers(1_200);
-        assert!(s.acc().conns.is_empty());
+        {
+            let mut a = s.acc();
+            Stats::observe_peers_at(
+                &mut a,
+                1_010,
+                10,
+                H,
+                &[sample("10.0.0.1:6881", 0, 40, 5)],
+                &loc,
+            );
+            Stats::observe_peers_at(&mut a, 1_020, 20, H, &[], &loc);
+            a.tidy_peers(1_100, 100);
+            assert_eq!(a.conns[&H].len(), 1);
+            a.tidy_peers(1_200, 200);
+            assert!(a.conns.is_empty());
+        }
+    }
+
+    #[test]
+    fn quick_reconnect_and_dimension_changes_are_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Stats::open(dir.path(), true, 1_000).unwrap();
+        s.acc().seen.insert(H, Default::default());
+        {
+            let mut a = s.acc();
+            // Connection starts at mono 10, sends 100 bytes.
+            Stats::observe_peers_at(
+                &mut a,
+                1_010,
+                10,
+                H,
+                &[sample("10.0.0.1:6881", 0, 100, 0)],
+                &loc,
+            );
+            // Quick reconnect 1 s later (within SAME=2) with counters reset to 25:
+            // must be treated as a fresh connection and add 25 bytes, not 0.
+            let mut reconnected = sample("10.0.0.1:6881", 0, 25, 0);
+            reconnected.client = Some("Transmission".into());
+            Stats::observe_peers_at(&mut a, 1_011, 11, H, &[reconnected], &loc);
+        }
+        assert_eq!(country_totals(&s)["NZ"], (0, 125, 1));
+        let a = s.acc();
+        let tr = a
+            .peer_traffic
+            .get(&(H, StatsStep::Hour, 0, Dim::Client, "Transmission".into()))
+            .unwrap();
+        assert_eq!(tr.uploaded, 25);
+        assert_eq!(tr.peers, 1, "new dimension key gets its own peer count");
     }
 }

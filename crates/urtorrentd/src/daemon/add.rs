@@ -97,7 +97,7 @@ pub fn content_renames(files: &[String], layout: ContentLayout) -> Vec<(usize, S
         ContentLayout::Subfolder => match files {
             [only] if !only.contains('/') => {
                 let stem = match only.rsplit_once('.') {
-                    Some((s, _)) if !s.is_empty() => s,
+                    Some((s, _)) if !s.is_empty() && s != "." && s != ".." => s,
                     _ => only.as_str(),
                 };
                 vec![(0, format!("{stem}/{only}"))]
@@ -189,18 +189,22 @@ pub(crate) fn check_options(o: &AddOptions) -> ApiResult<()> {
         ("save_path", &o.save_path),
         ("download_path", &o.download_path),
     ] {
-        if let Some(p) = p
-            && !std::path::Path::new(p).is_absolute()
-        {
-            return Err(ApiError::bad_request(format!(
-                "{name} must be an absolute path"
-            )));
+        if let Some(p) = p {
+            crate::util::normalize_abs_path(p, name).map_err(ApiError::bad_request)?;
         }
     }
     if let Some(p) = &o.file_priorities
         && p.iter().any(|x| *x > 7)
     {
         return Err(ApiError::bad_request("file priorities range from 0 to 7"));
+    }
+    if let Some(limits) = &o.share_limits
+        && let crate::store::RatioLimit::Limit(r) = limits.ratio
+        && (!r.is_finite() || r < 0.0)
+    {
+        return Err(ApiError::bad_request(
+            "ratio limit must be a non-negative number",
+        ));
     }
     if let Some(c) = &o.category {
         super::organize::check_category_name(c)?;
@@ -278,10 +282,11 @@ impl Daemon {
         if let Some(c) = cookie {
             req = req.header(reqwest::header::COOKIE, c);
         }
+        let host_label = crate::stats::db::tracker_host(url).unwrap_or_else(|| "URL".into());
         let mut resp = req
             .send()
             .await
-            .map_err(|e| download_failed(format!("fetching {url}: {e}")))?;
+            .map_err(|e| download_failed(format!("fetching {host_label}: {}", e.without_url())))?;
         if resp.status().is_redirection() {
             let location = resp
                 .headers()
@@ -292,25 +297,30 @@ impl Daemon {
             if location.to_ascii_lowercase().starts_with("magnet:") {
                 return parse_magnet(location, Some(url.to_string()));
             }
-            return Err(download_failed(format!("{url}: unfollowed redirect")));
+            return Err(download_failed(format!(
+                "{host_label}: unfollowed redirect"
+            )));
         }
         if !resp.status().is_success() {
-            return Err(download_failed(format!("{url}: HTTP {}", resp.status())));
+            return Err(download_failed(format!(
+                "{host_label}: HTTP {}",
+                resp.status()
+            )));
         }
         if resp
             .content_length()
             .is_some_and(|n| n > MAX_TORRENT_FILE as u64)
         {
-            return Err(download_failed(format!("{url}: larger than 64 MiB")));
+            return Err(download_failed(format!("{host_label}: larger than 64 MiB")));
         }
         let mut body = Vec::new();
         while let Some(chunk) = resp
             .chunk()
             .await
-            .map_err(|e| download_failed(format!("reading {url}: {e}")))?
+            .map_err(|e| download_failed(format!("reading {host_label}: {}", e.without_url())))?
         {
             if body.len() + chunk.len() > MAX_TORRENT_FILE {
-                return Err(download_failed(format!("{url}: larger than 64 MiB")));
+                return Err(download_failed(format!("{host_label}: larger than 64 MiB")));
             }
             body.extend_from_slice(&chunk);
         }
@@ -414,6 +424,7 @@ impl Daemon {
                 ContentLayout::Original
             },
             exclude_files: is_magnet && !settings.excluded_file_names.is_empty(),
+            forced: o.forced && !stopped,
         };
         // Stored first: a crash right after the engine add still finds the
         // torrent on the next start. Any old row of the same info-hash (and
@@ -444,7 +455,7 @@ impl Daemon {
             Source::Metainfo { bytes } => AddTorrent::metainfo(bytes, dir),
             Source::Magnet { uri } => AddTorrent::magnet(uri, dir),
         }
-        .paused(stopped && !hold)
+        .paused(stopped)
         .hold_after_metadata(hold)
         .sequential(o.sequential)
         .preallocate(o.preallocate.unwrap_or(settings.preallocate))
@@ -486,7 +497,7 @@ impl Daemon {
                 return Err(e.into());
             }
         };
-        self.insert(p.hash, id, record);
+        self.insert(p.hash, id, record, false);
 
         // Daemon-side options around the engine add. Failures here leave the
         // torrent added and are logged.
@@ -602,11 +613,7 @@ impl Daemon {
             );
         }
         let stop = record.stopped || record.stop_condition != StopCondition::None;
-        let forced = self
-            .session
-            .status(id)
-            .await
-            .is_ok_and(|s| !s.auto_managed && !record.stopped);
+        let forced = record.forced && !stop;
         let r = if stop {
             self.session.release(id).await
         } else if forced {
@@ -625,6 +632,7 @@ impl Daemon {
             .update_record(hash, |r| {
                 r.content_layout = ContentLayout::Original;
                 r.exclude_files = false;
+                r.forced = false;
                 if stop {
                     r.stopped = true;
                     r.stop_condition = StopCondition::None;
@@ -720,12 +728,16 @@ impl Daemon {
         let existing = self.session.trackers(id).await.unwrap_or_default();
         let hash = self.state().by_id.get(&id).copied();
         let mut tier = existing.iter().map(|t| t.tier + 1).max().unwrap_or(0);
+        let mut added = 0usize;
         for url in urls {
             if !valid_tracker_url(url) || existing.iter().any(|t| t.url == *url) {
                 continue;
             }
             match self.session.add_tracker(id, url.clone(), tier).await {
-                Ok(()) => tier += 1,
+                Ok(()) => {
+                    tier += 1;
+                    added += 1;
+                }
                 Err(e) => {
                     // The host only: tracker URLs can carry a passkey.
                     let host = crate::stats::db::tracker_host(url).unwrap_or_default();
@@ -736,6 +748,11 @@ impl Daemon {
                     }
                 }
             }
+        }
+        if added > 0
+            && let Some(h) = hash
+        {
+            self.invalidate_trackers(h);
         }
     }
 }

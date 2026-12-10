@@ -21,6 +21,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 
 use urtorrent::{InfoHash, SessionStats, TorrentStatus};
 
@@ -107,16 +108,20 @@ type Pending = (
 );
 
 /// What is observed and not written yet.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Acc {
     /// The recording period; `None` = not recording.
     period: Option<i64>,
     /// Counters are not comparable with the last ones (recording was off):
     /// the next observation only takes new baselines.
-    rebase: bool,
+    rebase_torrents: bool,
+    rebase_session: bool,
     seen: HashMap<InfoHash, Seen>,
     session_seen: (u64, u64),
     meta: HashMap<InfoHash, TorrentMeta>,
+    /// Torrents whose metadata changed since the last flush (written for
+    /// torrents already in `stats.db` even if they moved no data).
+    meta_dirty: HashSet<InfoHash>,
     /// Names given with an event for torrents the tick has not seen (one
     /// removed right after it was added), written with that event.
     names: HashMap<InfoHash, String>,
@@ -133,31 +138,68 @@ struct Acc {
     last_flush: u64,
     last_idle_days: u64,
     last_prune: u64,
-    /// When the recording period started: connections older than it are
-    /// baselines.
-    since: u64,
+    /// Monotonic origin for peer connection identity (immune to NTP steps).
+    epoch: Instant,
+    /// Monotonic seconds since `epoch` when the recording period started:
+    /// connections older than it are baselines.
+    since_mono: i64,
     /// Connections by torrent and address.
     conns: HashMap<InfoHash, HashMap<SocketAddr, Conn>>,
     /// Torrents whose counters moved since their peers were last sampled.
     active: HashSet<InfoHash>,
     /// Peer traffic by place, not written yet.
     peer_traffic: HashMap<PeerKey, PeerTraffic>,
-    /// Addresses already counted per torrent and bucket.
-    counted: HashMap<(InfoHash, StatsStep, u64), HashSet<IpAddr>>,
+    /// Addresses already counted per torrent, bucket, dimension and key.
+    counted: HashMap<PeerKey, HashSet<IpAddr>>,
     /// Autonomous system names known, and those not written yet.
     asn_names: HashMap<u32, String>,
     asn_pending: Vec<(u32, String)>,
 }
 
 impl Acc {
+    fn new(now: u64, period: Option<i64>) -> Acc {
+        Acc {
+            period,
+            rebase_torrents: false,
+            rebase_session: false,
+            seen: HashMap::new(),
+            session_seen: (0, 0),
+            meta: HashMap::new(),
+            meta_dirty: HashSet::new(),
+            names: HashMap::new(),
+            announces: HashMap::new(),
+            scrapes: HashMap::new(),
+            traffic: HashMap::new(),
+            days: HashMap::new(),
+            session: HashMap::new(),
+            events: Vec::new(),
+            last_flush: now,
+            last_idle_days: now,
+            last_prune: 0,
+            epoch: Instant::now(),
+            since_mono: 0,
+            conns: HashMap::new(),
+            active: HashSet::new(),
+            peer_traffic: HashMap::new(),
+            counted: HashMap::new(),
+            asn_names: HashMap::new(),
+            asn_pending: Vec::new(),
+        }
+    }
+
+    pub(super) fn mono_now(&self) -> u64 {
+        self.epoch.elapsed().as_secs()
+    }
+
     /// Take what a flush writes: everything, or all but the days in which
     /// only running time accumulated.
     fn take(&mut self, now: u64, idle_days: bool) -> Batch {
+        let mono = self.mono_now();
         let mut b = Batch {
             period: self.period.map(|p| (p, now)),
             ..Default::default()
         };
-        let mut hashes = Vec::new();
+        let mut hashes: Vec<InfoHash> = self.meta_dirty.drain().collect();
         for ((h, step, t), x) in self.traffic.drain() {
             hashes.push(h);
             b.traffic.push((hex(&h), step, t, x));
@@ -183,7 +225,7 @@ impl Acc {
         for ((host, step, t), (replies, errors)) in self.announces.drain() {
             b.announces.push((host, step, t, replies, errors));
         }
-        self.tidy_peers(now);
+        self.tidy_peers(now, mono);
         for (t, h, kind, state, detail) in self.events.drain(..) {
             hashes.push(h);
             b.events.push(EventRow {
@@ -246,13 +288,7 @@ impl Stats {
         };
         Ok(Stats {
             db: Arc::new(db),
-            acc: Mutex::new(Acc {
-                period,
-                last_flush: now,
-                last_idle_days: now,
-                since: now,
-                ..Default::default()
-            }),
+            acc: Mutex::new(Acc::new(now, period)),
             flush_lock: tokio::sync::Mutex::new(()),
         })
     }
@@ -277,7 +313,7 @@ impl Stats {
         if a.period.is_none() {
             return;
         }
-        let rebase = std::mem::take(&mut a.rebase);
+        let rebase_torrents = std::mem::take(&mut a.rebase_torrents);
         let (minute, hour, day) = (
             StatsStep::Minute.start(t),
             StatsStep::Hour.start(t),
@@ -294,8 +330,8 @@ impl Stats {
             };
             let prev = a.seen.get(&s.hash).copied();
             let base = match prev {
-                Some(p) if !rebase => p,
-                None if s.fresh && !rebase => Seen {
+                Some(p) if !rebase_torrents => p,
+                None if s.fresh && !rebase_torrents => Seen {
                     downloaded: 0,
                     uploaded: 0,
                     active: 0,
@@ -351,6 +387,7 @@ impl Stats {
                         tracker,
                     },
                 );
+                a.meta_dirty.insert(s.hash);
             }
             let traffic = Traffic {
                 downloaded: down,
@@ -392,7 +429,8 @@ impl Stats {
             }
         }
         if let Some(ss) = session {
-            let (down0, up0) = if rebase {
+            let rebase_session = std::mem::take(&mut a.rebase_session);
+            let (down0, up0) = if rebase_session {
                 (ss.downloaded, ss.uploaded)
             } else {
                 a.session_seen
@@ -469,7 +507,8 @@ impl Stats {
         a.seen.remove(hash);
         a.conns.remove(hash);
         a.active.remove(hash);
-        a.counted.retain(|(h, _, _), _| h != hash);
+        a.meta_dirty.remove(hash);
+        a.counted.retain(|(h, _, _, _, _), _| h != hash);
     }
 
     /// Write what was observed (see [`Flush`]), and apply the retention
@@ -524,8 +563,9 @@ impl Stats {
             let id = blocking(move || db.start_period(now)).await?;
             let mut a = self.acc();
             a.period = Some(id);
-            a.rebase = true;
-            a.since = now;
+            a.rebase_torrents = true;
+            a.rebase_session = true;
+            a.since_mono = i64::try_from(a.mono_now()).unwrap_or(i64::MAX);
             a.seen.clear();
             a.conns.clear();
             a.counted.clear();

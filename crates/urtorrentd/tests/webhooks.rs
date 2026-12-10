@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use axum::http::{HeaderMap, Method, StatusCode};
 use common::{TestDaemon, fixture, settings};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Value, json};
 use sha2::Sha256;
 
@@ -254,22 +254,43 @@ async fn torrent_events_are_posted_to_webhooks() {
         .2
         .clone();
     assert_eq!(removed["torrent"]["name"], "hooked.bin", "{removed}");
-    let flaky = leecher.get(&format!("/api/v1/webhooks/{flaky_id}")).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let flaky = loop {
+        let v = leecher.get(&format!("/api/v1/webhooks/{flaky_id}")).await;
+        if v["deliveries"]
+            .as_array()
+            .is_some_and(|d| !d.is_empty() && d[0]["attempts"] == 2)
+        {
+            break v;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "flaky delivery not recorded: {v}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
     assert_eq!(flaky["deliveries"][0]["attempts"], 2, "{flaky}");
     assert_eq!(flaky["deliveries"][0]["status"], 200);
     assert_eq!(flaky["has_secret"], false);
 
     // What a delivery sent can be read back, and sent again as it was.
-    let hook_now = leecher.get(&format!("/api/v1/webhooks/{id}")).await;
-    let delivery = hook_now["deliveries"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|d| d["event"] == "removed")
-        .unwrap()["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let delivery = loop {
+        let hook_now = leecher.get(&format!("/api/v1/webhooks/{id}")).await;
+        if let Some(d) = hook_now["deliveries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["event"] == "removed")
+        {
+            break d["id"].as_str().unwrap().to_string();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "removed delivery not recorded: {hook_now}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
     let sent = leecher
         .get(&format!("/api/v1/webhooks/{id}/deliveries/{delivery}"))
         .await;

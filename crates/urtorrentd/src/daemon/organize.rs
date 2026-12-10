@@ -16,12 +16,16 @@ use crate::error::{ApiError, ApiResult};
 use crate::store::{Categories, Category, Tags};
 use crate::util::blocking;
 
-/// Validate a category name: `a`, `a/b`; no empty segments, no backslashes.
+/// Validate a category name: `a`, `a/b`; no empty, `.` or `..` segments, no
+/// backslashes or control characters.
 pub(crate) fn check_category_name(name: &str) -> ApiResult<()> {
     let ok = !name.is_empty()
         && name.len() <= 255
         && !name.contains('\\')
-        && name.split('/').all(|s| !s.is_empty() && s.trim() == s);
+        && !name.chars().any(|c| c.is_control())
+        && name
+            .split('/')
+            .all(|s| !s.is_empty() && s != "." && s != ".." && s.trim() == s);
     if ok {
         Ok(())
     } else {
@@ -31,9 +35,14 @@ pub(crate) fn check_category_name(name: &str) -> ApiResult<()> {
     }
 }
 
-/// Validate a tag: non-empty, no commas, no surrounding spaces.
+/// Validate a tag: non-empty, no commas, no control chars, no surrounding spaces.
 pub(crate) fn check_tag(tag: &str) -> ApiResult<()> {
-    if tag.is_empty() || tag.len() > 255 || tag.contains(',') || tag.trim() != tag {
+    if tag.is_empty()
+        || tag.len() > 255
+        || tag.contains(',')
+        || tag.chars().any(|c| c.is_control())
+        || tag.trim() != tag
+    {
         return Err(ApiError::bad_request(format!("{tag:?} is not a valid tag")));
     }
     Ok(())
@@ -46,8 +55,28 @@ fn join(base: &str, rel: &str) -> String {
 fn check_category_paths(c: &Category) -> ApiResult<()> {
     for p in [&c.save_path, &c.download_path].into_iter().flatten() {
         if p.is_empty() || p.contains('\0') {
-            return Err(ApiError::bad_request("category paths must not be empty"));
+            return Err(ApiError::bad_request(
+                "category paths must not be empty or contain NUL bytes",
+            ));
         }
+        let path = Path::new(p);
+        if !path.is_absolute()
+            && (p.contains('\\')
+                || path
+                    .components()
+                    .any(|comp| matches!(comp, std::path::Component::ParentDir)))
+        {
+            return Err(ApiError::bad_request(
+                "relative category paths must not contain '..' or backslashes",
+            ));
+        }
+    }
+    if let crate::store::RatioLimit::Limit(r) = c.share_limits.ratio
+        && (!r.is_finite() || r < 0.0)
+    {
+        return Err(ApiError::bad_request(
+            "ratio limit must be a non-negative number",
+        ));
     }
     Ok(())
 }
@@ -80,6 +109,7 @@ impl Daemon {
     }
 
     async fn save_categories(&self) -> ApiResult<()> {
+        let _g = self.persist_lock.lock().await;
         let cats = self.state().categories.clone();
         let s = self.store.clone();
         blocking(move || s.save_categories(&cats)).await?;
@@ -87,6 +117,7 @@ impl Daemon {
     }
 
     async fn save_tags(&self) -> ApiResult<()> {
+        let _g = self.persist_lock.lock().await;
         let tags = self.state().tags.clone();
         let s = self.store.clone();
         blocking(move || s.save_tags(&tags)).await?;

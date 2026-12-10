@@ -11,7 +11,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use argon2::Argon2;
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::password_hash::phc::PasswordHash;
+use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -47,18 +48,18 @@ impl Default for Credentials {
 
 /// Hash a password for storage.
 pub fn hash_password(password: &str) -> std::io::Result<String> {
-    let salt = SaltString::encode_b64(&random_bytes::<16>()?)
-        .map_err(|e| std::io::Error::other(e.to_string()))?;
     Argon2::default()
-        .hash_password(password.as_bytes(), &salt)
+        .hash_password(password.as_bytes())
         .map(|h| h.to_string())
         .map_err(|e| std::io::Error::other(e.to_string()))
 }
 
 fn verify_password(hash: &str, password: &str) -> bool {
-    PasswordHash::new(hash)
-        .and_then(|h| Argon2::default().verify_password(password.as_bytes(), &h))
-        .is_ok()
+    PasswordHash::new(hash).ok().is_some_and(|h| {
+        Argon2::default()
+            .verify_password(password.as_bytes(), &h)
+            .is_ok()
+    })
 }
 
 fn sha256_hex(s: &str) -> String {
@@ -150,6 +151,15 @@ pub fn user_agent(ua: Option<&str>) -> Option<String> {
     (!ua.is_empty()).then(|| ua.to_string())
 }
 
+/// Maximum failed-login IP entries kept in memory (prevents IPv6 flood OOM).
+const MAX_FAILURES: usize = 4096;
+/// Unbanned failure counters expire after 24 hours.
+const FAILURE_TTL_SECS: u64 = 86_400;
+/// Maximum concurrent login sessions kept in memory.
+const MAX_SESSIONS: usize = 1024;
+/// Maximum concurrent Argon2 password verifications.
+const MAX_CONCURRENT_LOGINS: usize = 4;
+
 /// Authentication state.
 #[derive(Debug)]
 pub struct Auth {
@@ -161,6 +171,8 @@ pub struct Auth {
     failures: Mutex<HashMap<IpAddr, Failures>>,
     /// The API key's last use in this run.
     key_used: Mutex<Option<Use>>,
+    /// Limits concurrent Argon2 login checks.
+    login_gate: tokio::sync::Semaphore,
 }
 
 impl Auth {
@@ -172,7 +184,13 @@ impl Auth {
             sessions: Mutex::new(HashMap::new()),
             failures: Mutex::new(HashMap::new()),
             key_used: Mutex::new(None),
+            login_gate: tokio::sync::Semaphore::new(MAX_CONCURRENT_LOGINS),
         }
+    }
+
+    /// Acquire a permit for running an Argon2 login verification.
+    pub async fn acquire_login(&self) -> Option<tokio::sync::SemaphorePermit<'_>> {
+        self.login_gate.acquire().await.ok()
     }
 
     /// The stored credentials.
@@ -233,12 +251,36 @@ impl Auth {
         let Ok(mut f) = self.failures.lock() else {
             return false;
         };
+        let instant = Instant::now();
+        let unix = now();
+        if f.len() >= MAX_FAILURES && !f.contains_key(&ip) {
+            f.retain(|_, e| match e.banned_until {
+                Some(u) => u > instant,
+                None => unix.saturating_sub(e.last) < FAILURE_TTL_SECS,
+            });
+            while f.len() >= MAX_FAILURES {
+                // Evict the oldest unbanned entry first, else oldest overall.
+                let victim = f
+                    .iter()
+                    .min_by_key(|(_, e)| (e.banned_until.is_some(), e.last))
+                    .map(|(k, _)| *k);
+                match victim {
+                    Some(k) => {
+                        f.remove(&k);
+                    }
+                    None => break,
+                }
+            }
+        }
         let e = f.entry(ip).or_default();
-        e.count += 1;
-        e.last = now();
+        e.count = e.count.saturating_add(1);
+        e.last = unix;
         e.user_agent = user_agent;
         if e.count >= max.max(1) {
-            e.banned_until = Some(Instant::now() + ban);
+            let until = instant
+                .checked_add(ban)
+                .unwrap_or_else(|| instant + Duration::from_secs(365 * 86_400));
+            e.banned_until = Some(until);
             true
         } else {
             false
@@ -260,7 +302,10 @@ impl Auth {
             return Vec::new();
         };
         let (instant, unix) = (Instant::now(), now());
-        f.retain(|_, e| e.banned_until.is_none_or(|u| u > instant));
+        f.retain(|_, e| match e.banned_until {
+            Some(u) => u > instant,
+            None => unix.saturating_sub(e.last) < FAILURE_TTL_SECS,
+        });
         let mut out: Vec<FailedLogins> = f
             .iter()
             .map(|(ip, e)| FailedLogins {
@@ -269,7 +314,7 @@ impl Auth {
                 last: e.last,
                 banned_until: e
                     .banned_until
-                    .map(|u| unix + u.saturating_duration_since(instant).as_secs()),
+                    .map(|u| unix.saturating_add(u.saturating_duration_since(instant).as_secs())),
                 user_agent: e.user_agent.clone(),
             })
             .collect();
@@ -286,6 +331,15 @@ impl Auth {
         let sid = hex(&random_bytes::<32>()?);
         let t = now();
         if let Ok(mut s) = self.sessions.lock() {
+            while s.len() >= MAX_SESSIONS {
+                let oldest = s.iter().min_by_key(|(_, v)| v.last).map(|(k, _)| k.clone());
+                match oldest {
+                    Some(k) => {
+                        s.remove(&k);
+                    }
+                    None => break,
+                }
+            }
             s.insert(
                 sid.clone(),
                 Session {
@@ -596,5 +650,24 @@ mod tests {
         assert_eq!(user_agent(Some("  ")), None);
         assert_eq!(user_agent(Some("a\u{7}b\n")).as_deref(), Some("ab"));
         assert_eq!(user_agent(Some(&"x".repeat(500))).unwrap().len(), 200);
+    }
+
+    #[test]
+    fn argon2_06_verifies_phc_hashes_and_ban_duration_saturates() {
+        let fresh = hash_password("correct horse").unwrap();
+        assert!(fresh.starts_with("$argon2id$v=19$"), "{fresh}");
+        assert!(verify_password(&fresh, "correct horse"));
+        assert!(!verify_password(&fresh, "wrong"));
+        // Well-formed PHC hash for another password does not match, malformed returns false.
+        let other = "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHRzb21lc2FsdA$K/1vY2k1f0x4h2s7f0x4h2s7f0x4h2s7f0x4h2s7f0w";
+        assert!(!verify_password(other, "wrong"));
+        assert!(!verify_password("not-a-phc-hash", "wrong"));
+
+        // Huge ban duration must saturate rather than panicking on Instant::now() + duration.
+        let auth = Auth::new(Credentials::default());
+        let ip: IpAddr = "10.0.0.2".parse().unwrap();
+        assert!(auth.record_failure(ip, 1, Duration::MAX, None));
+        assert!(auth.is_banned(ip));
+        assert_eq!(auth.failed_logins().len(), 1);
     }
 }

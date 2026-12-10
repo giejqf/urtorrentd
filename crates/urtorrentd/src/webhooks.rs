@@ -14,9 +14,10 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
+use tokio::sync::{Semaphore, watch};
 
 use crate::error::{ApiError, ApiResult};
 use crate::log::{LogTopic, Logs};
@@ -29,6 +30,10 @@ use crate::util::{hex, now, random_bytes};
 pub const MAX_WEBHOOKS: usize = 32;
 /// Deliveries remembered per webhook, each with its payload.
 const KEEP_DELIVERIES: usize = 20;
+/// Concurrent background webhook HTTP requests at most.
+const MAX_IN_FLIGHT: usize = 16;
+/// Queued + active background delivery tasks at most.
+const MAX_PENDING: usize = 64;
 /// Waits before the retries.
 const RETRIES: [Duration; 3] = [
     Duration::from_secs(2),
@@ -39,7 +44,7 @@ const RETRIES: [Duration; 3] = [
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A webhook as stored (the `state` table, key `webhooks`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredWebhook {
     /// Id.
     pub id: u32,
@@ -53,6 +58,19 @@ pub struct StoredWebhook {
     pub secret: Option<String>,
     /// On.
     pub enabled: bool,
+}
+
+impl std::fmt::Debug for StoredWebhook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredWebhook")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("url", &self.url)
+            .field("events", &self.events)
+            .field("secret", &self.secret.as_ref().map(|_| "[redacted]"))
+            .field("enabled", &self.enabled)
+            .finish()
+    }
 }
 
 impl StoredWebhook {
@@ -114,35 +132,67 @@ pub fn signature(secret: &str, timestamp: u64, body: &[u8]) -> String {
     format!("sha256={}", hex(&mac.finalize().into_bytes()))
 }
 
+#[derive(Debug)]
+struct HookStore {
+    hooks: Vec<StoredWebhook>,
+    /// Monotonic id counter so deleted webhook ids are never reused in-process.
+    next_id: u32,
+}
+
 /// The webhooks and their recent deliveries.
 #[derive(Debug)]
 pub struct Webhooks {
-    hooks: RwLock<Vec<StoredWebhook>>,
+    hooks: RwLock<HookStore>,
     deliveries: Mutex<HashMap<u32, VecDeque<(WebhookDelivery, WebhookPayload)>>>,
     client: reqwest::Client,
     /// The main log: a delivery that failed for good goes there.
     logs: Arc<Logs>,
+    pending: Arc<Semaphore>,
+    in_flight: Arc<Semaphore>,
+    shutdown: watch::Receiver<bool>,
 }
 
 impl Webhooks {
     /// From the stored list.
-    pub fn new(hooks: Vec<StoredWebhook>, logs: Arc<Logs>) -> Result<Webhooks, String> {
+    pub fn new(
+        hooks: Vec<StoredWebhook>,
+        logs: Arc<Logs>,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<Webhooks, String> {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(TIMEOUT)
             .user_agent(concat!("urtorrentd/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| e.to_string())?;
+        let next_id = hooks.iter().map(|h| h.id).max().unwrap_or(0);
         Ok(Webhooks {
-            hooks: RwLock::new(hooks),
+            hooks: RwLock::new(HookStore { hooks, next_id }),
             deliveries: Mutex::new(HashMap::new()),
             client,
             logs,
+            pending: Arc::new(Semaphore::new(MAX_PENDING)),
+            in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
+            shutdown,
         })
     }
 
     fn hooks(&self) -> Vec<StoredWebhook> {
-        self.hooks.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.hooks
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .hooks
+            .clone()
+    }
+
+    fn hook_by_id(&self, id: u32) -> Option<StoredWebhook> {
+        self.hooks
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .hooks
+            .iter()
+            .find(|h| h.id == id)
+            .cloned()
     }
 
     /// What to store.
@@ -174,6 +224,7 @@ impl Webhooks {
         self.hooks
             .read()
             .unwrap_or_else(|e| e.into_inner())
+            .hooks
             .iter()
             .any(|h| h.wants(event))
     }
@@ -195,21 +246,26 @@ impl Webhooks {
     /// Add one.
     pub fn create(&self, req: WebhookRequest) -> ApiResult<Webhook> {
         let hook = {
-            let mut hooks = self.hooks.write().unwrap_or_else(|e| e.into_inner());
-            if hooks.len() >= MAX_WEBHOOKS {
+            let mut store = self.hooks.write().unwrap_or_else(|e| e.into_inner());
+            if store.hooks.len() >= MAX_WEBHOOKS {
                 return Err(ApiError::conflict(format!(
                     "{MAX_WEBHOOKS} webhooks at most"
                 )));
             }
+            let id = store
+                .next_id
+                .checked_add(1)
+                .ok_or_else(|| ApiError::conflict("webhook id limit reached"))?;
             let hook = StoredWebhook {
-                id: hooks.iter().map(|h| h.id).max().unwrap_or(0) + 1,
+                id,
                 name: check_name(req.name)?,
                 url: check_url(&req.url)?,
                 events: dedup(req.events),
                 secret: check_secret(req.secret)?,
                 enabled: req.enabled.unwrap_or(true),
             };
-            hooks.push(hook.clone());
+            store.next_id = id;
+            store.hooks.push(hook.clone());
             hook
         };
         Ok(self.view(&hook))
@@ -218,8 +274,9 @@ impl Webhooks {
     /// Change one.
     pub fn update(&self, id: u32, p: WebhookPatch) -> ApiResult<Webhook> {
         let hook = {
-            let mut hooks = self.hooks.write().unwrap_or_else(|e| e.into_inner());
-            let h = hooks
+            let mut store = self.hooks.write().unwrap_or_else(|e| e.into_inner());
+            let h = store
+                .hooks
                 .iter_mut()
                 .find(|h| h.id == id)
                 .ok_or_else(|| ApiError::not_found(format!("no webhook {id}")))?;
@@ -247,10 +304,10 @@ impl Webhooks {
 
     /// Remove one.
     pub fn delete(&self, id: u32) -> ApiResult<()> {
-        let mut hooks = self.hooks.write().unwrap_or_else(|e| e.into_inner());
-        let before = hooks.len();
-        hooks.retain(|h| h.id != id);
-        if hooks.len() == before {
+        let mut store = self.hooks.write().unwrap_or_else(|e| e.into_inner());
+        let before = store.hooks.len();
+        store.hooks.retain(|h| h.id != id);
+        if store.hooks.len() == before {
             return Err(ApiError::not_found(format!("no webhook {id}")));
         }
         self.deliveries
@@ -279,12 +336,38 @@ impl Webhooks {
 
     /// Send an event to every webhook that wants it, in the background.
     pub fn fire(self: &Arc<Self>, payload: WebhookPayload) {
+        if *self.shutdown.borrow() {
+            return;
+        }
         for hook in self.hooks().into_iter().filter(|h| h.wants(payload.event)) {
+            let Ok(pending_permit) = self.pending.clone().try_acquire_owned() else {
+                self.logs.warn(
+                    LogTopic::Webhooks,
+                    "webhook delivery queue is full; dropping event",
+                );
+                break;
+            };
             let this = self.clone();
             let payload = payload.clone();
             tokio::spawn(async move {
+                let _pending = pending_permit;
+                let mut shutdown = this.shutdown.clone();
+                let flight = tokio::select! {
+                    p = this.in_flight.clone().acquire_owned() => match p {
+                        Ok(p) => p,
+                        Err(_) => return,
+                    },
+                    _ = shutdown.changed() => return,
+                };
                 let d = this.deliver(&hook, &payload, true).await;
-                if let Some(e) = &d.error {
+                drop(flight);
+                if d.attempts == 0 {
+                    return;
+                }
+                if let Some(e) = &d.error
+                    && !*this.shutdown.borrow()
+                    && this.hook_by_id(hook.id).is_some()
+                {
                     this.log_failure(&hook, &d, e);
                 }
                 this.remember(hook.id, d, payload);
@@ -358,7 +441,10 @@ impl Webhooks {
     }
 
     fn remember(&self, id: u32, d: WebhookDelivery, payload: WebhookPayload) {
-        if !self.hooks().iter().any(|h| h.id == id) {
+        // Hold the hooks read lock across the deliveries update so `delete()`
+        // (which holds the hooks write lock) cannot race and leave orphan rows.
+        let store = self.hooks.read().unwrap_or_else(|e| e.into_inner());
+        if !store.hooks.iter().any(|h| h.id == id) {
             return;
         }
         let mut all = self.deliveries.lock().unwrap_or_else(|e| e.into_inner());
@@ -388,21 +474,38 @@ impl Webhooks {
             attempts: 0,
         };
         let waits = if retry { &RETRIES[..] } else { &[] };
+        let mut shutdown = self.shutdown.clone();
+        let mut current = hook.clone();
         for attempt in 0..=waits.len() {
             if attempt > 0 {
-                tokio::time::sleep(waits[attempt - 1]).await;
+                if *shutdown.borrow() {
+                    return out;
+                }
+                tokio::select! {
+                    () = tokio::time::sleep(waits[attempt - 1]) => {}
+                    _ = shutdown.changed() => return out,
+                }
+                // Stop retrying if the webhook was deleted or disabled; use its
+                // latest URL and secret if edited.
+                let Some(fresh) = self.hook_by_id(hook.id) else {
+                    return out;
+                };
+                if !fresh.enabled {
+                    return out;
+                }
+                current = fresh;
             }
             out.attempts += 1;
             let ts = now();
             let mut req = self
                 .client
-                .post(&hook.url)
+                .post(&current.url)
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .header("X-Urtorrentd-Event", &event)
                 .header("X-Urtorrentd-Delivery", &p.delivery)
                 .header("X-Urtorrentd-Timestamp", ts.to_string())
                 .body(body.clone());
-            if let Some(secret) = &hook.secret {
+            if let Some(secret) = &current.secret {
                 req = req.header("X-Urtorrentd-Signature", signature(secret, ts, &body));
             }
             match req.send().await {

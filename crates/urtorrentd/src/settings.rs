@@ -282,23 +282,34 @@ fn is_origin(s: &str) -> bool {
     let Some((scheme, rest)) = s.split_once("://") else {
         return false;
     };
-    let (host, port) = match rest.strip_prefix('[') {
+    let (host, port, is_v6) = match rest.strip_prefix('[') {
         Some(v6) => match v6.split_once(']') {
-            Some((h, p)) => (h, p.strip_prefix(':')),
+            Some((h, "")) => (h, None, true),
+            Some((h, p)) => match p.strip_prefix(':') {
+                Some(port) => (h, Some(port), true),
+                None => return false,
+            },
             None => return false,
         },
         None => match rest.rsplit_once(':') {
-            Some((h, p)) => (h, Some(p)),
-            None => (rest, None),
+            Some((h, p)) => (h, Some(p), false),
+            None => (rest, None, false),
         },
     };
-    matches!(scheme, "http" | "https")
-        && !host.is_empty()
-        && host
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | ':'))
-        && port
-            .is_none_or(|p| !p.is_empty() && p.len() <= 5 && p.chars().all(|c| c.is_ascii_digit()))
+    let host_ok = if is_v6 {
+        host.parse::<Ipv6Addr>().is_ok()
+    } else {
+        !host.is_empty()
+            && host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
+    };
+    let port_ok = port.is_none_or(|p| {
+        !p.is_empty()
+            && p.chars().all(|c| c.is_ascii_digit())
+            && p.parse::<u16>().is_ok_and(|n| n > 0)
+    });
+    matches!(scheme, "http" | "https") && host_ok && port_ok
 }
 
 /// Fields that only take effect when the engine is rebuilt at the next start.
@@ -539,28 +550,25 @@ impl Settings {
         if self.listen_v4.is_none() && self.listen_v6.is_none() {
             return Err("listen_v4 and listen_v6 cannot both be off".into());
         }
-        if !std::path::Path::new(&self.save_path).is_absolute() {
-            return Err("save_path must be an absolute path".into());
-        }
-        if let Some(p) = &self.download_path
-            && !std::path::Path::new(p).is_absolute()
-        {
-            return Err("download_path must be an absolute path".into());
+        crate::util::normalize_abs_path(&self.save_path, "save_path")?;
+        if let Some(p) = &self.download_path {
+            crate::util::normalize_abs_path(p, "download_path")?;
         }
         for (name, p) in [
             ("export_dir", &self.export_dir),
             ("export_dir_finished", &self.export_dir_finished),
         ] {
-            if let Some(p) = p
-                && !std::path::Path::new(p).is_absolute()
-            {
-                return Err(format!("{name} must be an absolute path"));
+            if let Some(p) = p {
+                crate::util::normalize_abs_path(p, name)?;
             }
         }
-        if let Some(u) = &self.add_trackers_url
-            && !(u.starts_with("http://") || u.starts_with("https://"))
-        {
-            return Err("add_trackers_url must be an http or https URL".into());
+        if let Some(u) = &self.add_trackers_url {
+            let ok = u.len() <= 2048
+                && reqwest::Url::parse(u)
+                    .is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https"));
+            if !ok {
+                return Err("add_trackers_url must be an http or https URL".into());
+            }
         }
         if let Some(n) = &self.instance_name
             && (n.chars().count() > 64 || n.chars().any(char::is_control))
@@ -599,8 +607,8 @@ impl Settings {
             s.bounds()?;
             s.zone()?;
         }
-        if self.rss_refresh_interval < 60 {
-            return Err("rss_refresh_interval must be at least 60 seconds".into());
+        if !(60..=31_536_000).contains(&self.rss_refresh_interval) {
+            return Err("rss_refresh_interval must be between 60 and 31536000 seconds".into());
         }
         if self.rss_fetch_delay > 3600 {
             return Err("rss_fetch_delay must be at most 3600 seconds".into());
@@ -611,13 +619,14 @@ impl Settings {
         if self.watch_folders.len() > 32 {
             return Err("watch_folders: 32 at most".into());
         }
+        let mut watch_paths = Vec::with_capacity(self.watch_folders.len());
         for (i, w) in self.watch_folders.iter().enumerate() {
-            if !std::path::Path::new(&w.path).is_absolute() {
-                return Err(format!("watch_folders[{i}].path must be an absolute path"));
-            }
-            if self.watch_folders[..i].iter().any(|o| o.path == w.path) {
+            let norm =
+                crate::util::normalize_abs_path(&w.path, &format!("watch_folders[{i}].path"))?;
+            if watch_paths.contains(&norm) {
                 return Err(format!("watch_folders[{i}]: {} is listed twice", w.path));
             }
+            watch_paths.push(norm);
             crate::daemon::check_add_options(&w.options)
                 .map_err(|e| format!("watch_folders[{i}].options: {}", e.message))?;
         }
@@ -628,10 +637,8 @@ impl Settings {
             ("geoip_database", &self.geoip_database),
             ("geoip_asn_database", &self.geoip_asn_database),
         ] {
-            if let Some(p) = p
-                && !std::path::Path::new(p).is_absolute()
-            {
-                return Err(format!("{name} must be an absolute path"));
+            if let Some(p) = p {
+                crate::util::normalize_abs_path(p, name)?;
             }
         }
         if let Some(sfx) = &self.incomplete_file_suffix
@@ -678,6 +685,9 @@ impl Settings {
         }
         if self.api_session_timeout == 0 {
             return Err("api_session_timeout must be at least 1".into());
+        }
+        if !(1..=31_536_000).contains(&self.api_ban_duration) {
+            return Err("api_ban_duration must be between 1 and 31536000 seconds".into());
         }
         Ok(())
     }
@@ -879,6 +889,9 @@ pub async fn apply_bans(
 
 /// An announce URL we accept for automatic tracker lists.
 pub fn valid_tracker_url(url: &str) -> bool {
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
     let lower = url.to_ascii_lowercase();
     ["http://", "https://", "udp://"]
         .iter()
@@ -910,8 +923,11 @@ mod tests {
             "https://*.example.com",
             "https://x:",
             "https://x:123456",
+            "https://x:65536",
+            "https://x:0",
             "https://",
             "http://[::1",
+            "http://[::1]evil.com",
         ] {
             assert!(!is_origin(bad), "{bad}");
         }
@@ -949,6 +965,22 @@ mod tests {
             ..Settings::default()
         };
         assert!(s.validate().is_err());
+        for bad_ban in [0, 31_536_001] {
+            let s = Settings {
+                save_path: "/srv".into(),
+                api_ban_duration: bad_ban,
+                ..Settings::default()
+            };
+            assert!(s.validate().is_err(), "api_ban_duration={bad_ban}");
+        }
+        let s = Settings {
+            save_path: "/srv".into(),
+            rss_refresh_interval: 31_536_001,
+            ..Settings::default()
+        };
+        assert!(s.validate().is_err());
+        assert!(!valid_tracker_url("http://tracker.example/announce\r\n"));
+        assert!(!valid_tracker_url("http://tracker.example/a b"));
     }
 
     #[test]

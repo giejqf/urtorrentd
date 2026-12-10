@@ -55,8 +55,22 @@ async fn send(router: &Router, req: Request<Body>) -> (StatusCode, HeaderMap, Ve
         .unwrap()
         .to_bytes()
         .to_vec();
-    if path.starts_with("/api/v1/") && common::operation_exists(&method, &path) {
-        common::validate_response(&method, &path, status, &body, &headers);
+    if path.starts_with("/api/v1/") {
+        if common::operation_exists(&method, &path) {
+            common::validate_response(&method, &path, status, &body, &headers);
+        } else {
+            assert!(
+                method == Method::OPTIONS
+                    || matches!(
+                        status,
+                        StatusCode::NOT_FOUND
+                            | StatusCode::METHOD_NOT_ALLOWED
+                            | StatusCode::UNAUTHORIZED
+                            | StatusCode::FORBIDDEN
+                    ),
+                "undocumented endpoint {method} {path} returned {status}"
+            );
+        }
     }
     (status, headers, body)
 }

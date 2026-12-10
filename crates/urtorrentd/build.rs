@@ -16,15 +16,22 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<(),
         if entry.file_name().to_string_lossy().starts_with('.') {
             continue;
         }
-        if path.is_dir() {
+        let ft = entry
+            .file_type()
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if ft.is_dir() {
             walk(root, &path, out)?;
-        } else if path.is_file() {
+        } else if ft.is_file() {
             let rel = path
                 .strip_prefix(root)
                 .map_err(|e| e.to_string())?
                 .components()
-                .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
+                .map(|c| {
+                    c.as_os_str().to_str().map(str::to_owned).ok_or_else(|| {
+                        format!("non-UTF-8 path in web UI build: {}", path.display())
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?
                 .join("/");
             out.push((rel, path));
         }

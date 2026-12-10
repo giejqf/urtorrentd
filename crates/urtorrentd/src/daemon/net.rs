@@ -6,7 +6,7 @@
 //! `add_trackers_url`, and following `listen_interface` as its addresses
 //! change.
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -31,6 +31,7 @@ const MAX_TRACKERS: usize = 1000;
 /// A fetched tracker list.
 #[derive(Debug, Clone)]
 struct TrackerList {
+    generation: u64,
     url: String,
     trackers: Vec<String>,
     fetched: Option<u64>,
@@ -44,6 +45,7 @@ struct TrackerList {
 pub(crate) struct NetState {
     cookies: Vec<Cookie>,
     trackers: Option<TrackerList>,
+    next_tracker_gen: u64,
     /// The listen addresses in force.
     listening: Option<(Option<Ipv4Addr>, Option<Ipv6Addr>)>,
 }
@@ -57,6 +59,7 @@ impl NetState {
         NetState {
             cookies,
             trackers: None,
+            next_tracker_gen: 0,
             listening: Some(listening),
         }
     }
@@ -70,32 +73,57 @@ fn check_cookie(c: &Cookie) -> ApiResult<()> {
         )))
     };
     let token = |s: &str| {
-        !s.chars()
-            .any(|ch| ch.is_control() || ch.is_whitespace() || ";,=".contains(ch))
+        s.is_ascii()
+            && !s
+                .chars()
+                .any(|ch| ch.is_control() || ch.is_whitespace() || ";,=".contains(ch))
     };
     if c.name.is_empty() || c.name.len() > 256 || !token(&c.name) {
-        return bad("a name is 1 to 256 characters without spaces, `;`, `,` or `=`");
+        return bad("a name is 1 to 256 ASCII characters without spaces, `;`, `,` or `=`");
     }
-    if c.value.len() > 4096 || c.value.chars().any(|ch| ch.is_control() || ch == ';') {
-        return bad("a value is at most 4096 characters without `;`");
+    if c.value.len() > 4096
+        || !c.value.is_ascii()
+        || c.value.chars().any(|ch| ch.is_control() || ch == ';')
+    {
+        return bad("a value is at most 4096 ASCII characters without `;`");
     }
     let domain = c.domain.trim_start_matches('.');
-    if domain.is_empty() || domain.len() > 253 || domain.contains(['/', ' ', ':']) {
+    if domain.is_empty()
+        || domain.len() > 253
+        || !domain.is_ascii()
+        || domain
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || "/:;\\".contains(ch))
+    {
         return bad("the domain is a host name");
     }
-    if !c.path.starts_with('/') {
+    if !c.path.starts_with('/') || !c.path.is_ascii() || c.path.chars().any(char::is_control) {
         return bad("the path starts with /");
     }
     Ok(())
 }
 
+/// Whether `req_path` matches `cookie_path` on a path segment boundary (RFC 6265 §5.1.4).
+fn path_matches(req_path: &str, cookie_path: &str) -> bool {
+    if req_path == cookie_path {
+        return true;
+    }
+    req_path
+        .strip_prefix(cookie_path)
+        .is_some_and(|rest| cookie_path.ends_with('/') || rest.starts_with('/'))
+}
+
 /// Whether a cookie goes with a request for `host` and `path` at `now`.
 fn cookie_for(c: &Cookie, host: &str, path: &str, now: u64) -> bool {
     let domain = c.domain.trim_start_matches('.').to_ascii_lowercase();
-    let host = host.to_ascii_lowercase();
-    (host == domain || host.ends_with(&format!(".{domain}")))
-        && path.starts_with(&c.path)
-        && c.expires.is_none_or(|e| e > now)
+    let host = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    let is_ip = domain.parse::<IpAddr>().is_ok() || host.parse::<IpAddr>().is_ok();
+    let domain_ok = if is_ip {
+        host == domain
+    } else {
+        host == domain || host.ends_with(&format!(".{domain}"))
+    };
+    domain_ok && path_matches(path, &c.path) && c.expires.is_none_or(|e| e > now)
 }
 
 /// A tracker list: one URL per line; blank lines and `#` comments skipped.
@@ -199,7 +227,7 @@ impl Daemon {
         let Some(url) = self.settings().add_trackers_url else {
             return;
         };
-        {
+        let generation = {
             let mut net = self.net();
             let due = match &net.trackers {
                 Some(l) if l.url == url => {
@@ -216,7 +244,10 @@ impl Daemon {
                 return;
             }
             let keep = net.trackers.take().filter(|l| l.url == url);
+            net.next_tracker_gen = net.next_tracker_gen.wrapping_add(1);
+            let generation = net.next_tracker_gen;
             net.trackers = Some(TrackerList {
+                generation,
                 url: url.clone(),
                 trackers: keep
                     .as_ref()
@@ -227,12 +258,17 @@ impl Daemon {
                 tried: Instant::now(),
                 fetching: true,
             });
-        }
+            generation
+        };
         let d = self.clone();
         tokio::spawn(async move {
             let r = d.fetch_tracker_list(&url).await;
             let mut net = d.net();
-            if let Some(l) = net.trackers.as_mut().filter(|l| l.url == url) {
+            if let Some(l) = net
+                .trackers
+                .as_mut()
+                .filter(|l| l.url == url && l.generation == generation)
+            {
                 l.fetching = false;
                 // The host only: the list's URL can carry a token.
                 let host = crate::stats::db::tracker_host(&url).unwrap_or_default();
@@ -259,13 +295,23 @@ impl Daemon {
     }
 
     async fn fetch_tracker_list(&self, url: &str) -> Result<Vec<String>, String> {
-        let mut req = self.http.get(url);
+        let agent = self.settings().identity.profile().user_agent;
+        let mut req = self
+            .http
+            .get(url)
+            .header(reqwest::header::USER_AGENT, agent);
         if let Some(c) = self.cookie_header(url) {
             req = req.header(reqwest::header::COOKIE, c);
         }
         let mut resp = req.send().await.map_err(|e| e.without_url().to_string())?;
         if !resp.status().is_success() {
             return Err(format!("HTTP {}", resp.status()));
+        }
+        if resp
+            .content_length()
+            .is_some_and(|n| n > MAX_TRACKER_LIST as u64)
+        {
+            return Err("larger than 1 MiB".into());
         }
         let mut body = Vec::new();
         while let Some(chunk) = resp
@@ -293,15 +339,22 @@ impl Daemon {
 
     /// Follow `listen_interface` as its addresses change (the tick).
     pub(crate) async fn interface_tick(&self) {
+        if self.settings().listen_interface.is_none() {
+            return;
+        }
+        let _ops = self.ops.lock().await;
         let s = self.settings();
-        let Some(name) = &s.listen_interface else {
+        let Some(name) = s.listen_interface.clone() else {
             return;
         };
-        let want = crate::interfaces::listen_addresses(&s);
+        let port = s.listen_port;
+        let Ok(want) = blocking(move || Ok(crate::interfaces::listen_addresses(&s))).await else {
+            return;
+        };
         if Some(want) == self.net().listening {
             return;
         }
-        match self.session.set_listen(s.listen_port, want.0, want.1).await {
+        match self.session.set_listen(port, want.0, want.1).await {
             Ok(_) => {
                 self.set_listening(want);
                 let shown: Vec<String> =
@@ -347,8 +400,18 @@ mod tests {
         let c = cookie(".tracker.example", "/rss", None);
         assert!(cookie_for(&c, "tracker.example", "/rss/feed", 0));
         assert!(cookie_for(&c, "www.Tracker.example", "/rss", 0));
+        assert!(!cookie_for(&c, "tracker.example", "/rss2", 0));
         assert!(!cookie_for(&c, "eviltracker.example", "/rss", 0));
         assert!(!cookie_for(&c, "tracker.example", "/dl", 0));
+        // IP literals match only themselves, never as suffixes.
+        let ip_cookie = cookie("2.3.4", "/", None);
+        assert!(!cookie_for(&ip_cookie, "1.2.3.4", "/", 0));
+        assert!(cookie_for(
+            &cookie("127.0.0.1", "/", None),
+            "127.0.0.1",
+            "/",
+            0
+        ));
         assert!(!cookie_for(
             &cookie("tracker.example", "/", Some(10)),
             "tracker.example",

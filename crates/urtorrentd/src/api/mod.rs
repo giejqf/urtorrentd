@@ -50,6 +50,8 @@ pub const BASE: &str = "/api/v1";
 pub const SESSION_COOKIE: &str = "urtorrentd_sid";
 /// Largest request body (base64 `.torrent` files can be large).
 const BODY_LIMIT: usize = 96 * 1024 * 1024;
+/// Largest request body on unauthenticated public routes (`/auth/login`, `/auth/setup`).
+const PUBLIC_BODY_LIMIT: usize = 16 * 1024;
 
 type AppState = Arc<Daemon>;
 
@@ -398,6 +400,7 @@ pub fn router(daemon: Arc<Daemon>) -> axum::Router {
 /// no authentication.
 pub fn router_with_ui(daemon: Arc<Daemon>, ui: Option<WebUi>) -> axum::Router {
     let (public, protected) = routes();
+    let public = public.route_layer(DefaultBodyLimit::max(PUBLIC_BODY_LIMIT));
     let protected = protected.route_layer(axum::middleware::from_fn_with_state(
         daemon.clone(),
         guard::authenticate,

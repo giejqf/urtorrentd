@@ -19,7 +19,13 @@ use crate::model::{PreviewInfo, PreviewRequest};
 /// Fetch a torrent's metadata without adding it: a magnet link or info-hash
 /// asks peers (poll `GET /previews/{hash}` until `ready`), a URL is
 /// downloaded. Asking again for the same torrent returns the same preview.
-#[utoipa::path(post, path = "/previews", tag = "torrents", request_body = PreviewRequest, responses((status = 200, body = PreviewInfo)))]
+#[utoipa::path(
+    post, path = "/previews", tag = "torrents", request_body = PreviewRequest,
+    responses(
+        (status = 200, body = PreviewInfo),
+        (status = 502, description = "Downloading the URL failed.", body = crate::error::ErrorBody),
+    )
+)]
 pub(crate) async fn create_preview(
     State(d): State<Arc<Daemon>>,
     Json(req): Json<PreviewRequest>,

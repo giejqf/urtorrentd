@@ -157,6 +157,10 @@ pub struct TorrentRecord {
     /// its metadata arrives (the setting was on when it was added).
     #[serde(default)]
     pub exclude_files: bool,
+    /// A held torrent that was added forced (should call `force_resume` instead
+    /// of `resume` once its hold ends).
+    #[serde(default)]
+    pub forced: bool,
 }
 
 /// A category.
@@ -236,7 +240,7 @@ impl Store {
     /// Open (create, migrate) the database in `root`, importing a 0.1.0
     /// data directory the first time.
     pub fn open(root: impl Into<PathBuf>) -> io::Result<Store> {
-        let root = root.into();
+        let root = std::path::absolute(root.into())?;
         std::fs::create_dir_all(&root)?;
         let path = root.join(DB_FILE);
         let fresh = !path.exists();
@@ -807,6 +811,7 @@ mod tests {
             save_path: "/srv".into(),
             download_path: None,
             stopped: false,
+            forced: false,
             category: None,
             tags: BTreeSet::new(),
             name: None,

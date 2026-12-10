@@ -48,10 +48,9 @@ fn months(now: jiff::Timestamp) -> Vec<String> {
     out
 }
 
-/// Unpack a download, check that it is a database of `kind`, and put it in
-/// place: written beside the file at `path` and renamed over it, so a bad
-/// download leaves the old one as it was.
-fn install(path: &Path, gz: &[u8], kind: &str) -> Result<(), String> {
+/// Unpack a download, check that it is a database of `kind`, and stage it
+/// beside `path` (`<path>.part`, synced) without touching the live file yet.
+fn stage(path: &Path, gz: &[u8], kind: &str) -> Result<PathBuf, String> {
     let mut db = Vec::new();
     flate2::read::GzDecoder::new(gz)
         .take(MAX_MMDB + 1)
@@ -72,13 +71,13 @@ fn install(path: &Path, gz: &[u8], kind: &str) -> Result<(), String> {
     let write = || -> std::io::Result<()> {
         let mut f = std::fs::File::create(&part)?;
         f.write_all(&db)?;
-        f.sync_all()?;
-        std::fs::rename(&part, path)
+        f.sync_all()
     };
     write().map_err(|e| {
         let _ = std::fs::remove_file(&part);
         format!("{}: {e}", path.display())
-    })
+    })?;
+    Ok(part)
 }
 
 impl Daemon {
@@ -94,18 +93,50 @@ impl Daemon {
             .try_lock()
             .map_err(|_| ApiError::conflict("a GeoIP download is running"))?;
         let dir = self.store.root().join("geoip");
-        let mut paths: Vec<PathBuf> = Vec::new();
+        let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
         let mut month = String::new();
         for (name, kind) in DBIP_FILES {
-            let (m, gz) = self.fetch_dbip(name).await?;
+            let fetched = self.fetch_dbip(name).await;
+            let (m, gz) = match fetched {
+                Ok(v) => v,
+                Err(e) => {
+                    for (part, _) in &staged {
+                        let _ = std::fs::remove_file(part);
+                    }
+                    return Err(e);
+                }
+            };
             let path = dir.join(format!("dbip-{name}-lite.mmdb"));
             let p = path.clone();
-            blocking(move || install(&p, &gz, kind).map_err(std::io::Error::other))
-                .await
-                .map_err(|e| failed(format!("DB-IP Lite {name} {m}: {e}")))?;
-            paths.push(path);
-            month = m;
+            match blocking(move || stage(&p, &gz, kind).map_err(std::io::Error::other)).await {
+                Ok(part) => {
+                    staged.push((part, path));
+                    month = m;
+                }
+                Err(e) => {
+                    for (part, _) in &staged {
+                        let _ = std::fs::remove_file(part);
+                    }
+                    return Err(failed(format!("DB-IP Lite {name} {m}: {e}")));
+                }
+            }
         }
+        let paths: Vec<PathBuf> = staged.iter().map(|(_, p)| p.clone()).collect();
+        blocking(move || {
+            let mut result = Ok(());
+            for (part, path) in &staged {
+                if result.is_ok() {
+                    if let Err(e) = std::fs::rename(part, path) {
+                        result = Err(std::io::Error::other(format!("{}: {e}", path.display())));
+                    }
+                } else {
+                    let _ = std::fs::remove_file(part);
+                }
+            }
+            result
+        })
+        .await
+        .map_err(|e| failed(format!("DB-IP Lite {month}: {e}")))?;
         let text = |p: &PathBuf| p.to_string_lossy().into_owned();
         self.update_settings(SettingsPatch {
             geoip_database: paths.first().map(|p| Some(text(p))),
@@ -114,8 +145,11 @@ impl Daemon {
         })
         .await?;
         // Same paths as before: the files changed under them.
-        for msg in self.geo.refresh() {
-            self.logs.info(LogTopic::Statistics, msg);
+        let geo = self.geo.clone();
+        if let Ok(msgs) = blocking(move || Ok(geo.refresh())).await {
+            for msg in msgs {
+                self.logs.info(LogTopic::Statistics, msg);
+            }
         }
         self.logs.info(
             LogTopic::Statistics,
@@ -188,9 +222,9 @@ mod tests {
             e.write_all(bytes).unwrap();
             e.finish().unwrap()
         };
-        let err = install(&path, b"not gzip", "DBIP-Country-Lite").unwrap_err();
+        let err = stage(&path, b"not gzip", "DBIP-Country-Lite").unwrap_err();
         assert!(err.starts_with("unpacking"), "{err}");
-        let err = install(&path, &gz(b"not a database"), "DBIP-Country-Lite").unwrap_err();
+        let err = stage(&path, &gz(b"not a database"), "DBIP-Country-Lite").unwrap_err();
         assert!(err.starts_with("not a MaxMind DB"), "{err}");
         assert!(!path.exists() && !path.with_extension("mmdb.part").exists());
     }

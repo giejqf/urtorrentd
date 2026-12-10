@@ -244,7 +244,11 @@ async fn a_stream_keeps_its_session_and_ends_with_it() {
         .await
         .unwrap();
     assert_eq!(out.status().as_u16(), 204);
-    assert!(r.next(5).await.is_none(), "the stream outlived its session");
+    let end = tokio::time::timeout(Duration::from_secs(5), async {
+        while r.next(5).await.is_some() {}
+    })
+    .await;
+    assert!(end.is_ok(), "the stream outlived its session");
 
     // Without a stream, the session expires after the timeout.
     let login = client

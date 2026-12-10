@@ -21,6 +21,18 @@ use super::Daemon;
 use crate::error::ApiResult;
 use crate::log::LogTopic;
 
+/// Strip `suffix` from `path` only when the remaining filename segment is
+/// non-empty and not `.` or `..` (so a file literally named `.!qB` or `dir/.!qB`
+/// is never renamed to `""` or `"dir/"`).
+fn strip_file_suffix<'a>(path: &'a str, suffix: &str) -> Option<&'a str> {
+    let base = path.strip_suffix(suffix)?;
+    let file_name = base.rsplit('/').next().unwrap_or(base);
+    if file_name.is_empty() || file_name == "." || file_name == ".." {
+        return None;
+    }
+    Some(base)
+}
+
 /// The name a file should have: `old` removed if present, `new` appended if
 /// the file is not complete.
 pub(crate) fn wanted_name(
@@ -29,7 +41,7 @@ pub(crate) fn wanted_name(
     old: Option<&str>,
     new: Option<&str>,
 ) -> String {
-    let base = old.and_then(|o| path.strip_suffix(o)).unwrap_or(path);
+    let base = old.and_then(|o| strip_file_suffix(path, o)).unwrap_or(path);
     match new {
         Some(n) if !complete => format!("{base}{n}"),
         _ => base.to_string(),
@@ -60,21 +72,26 @@ impl Daemon {
         }
         let files = self.session.files(id).await?;
         let mut renamed = 0;
-        let mut r = Ok(());
+        let mut first_err = None;
         for (index, f) in files.iter().enumerate() {
             let want = wanted_name(&f.path, f.done >= f.size, old, new);
             if want != f.path {
-                r = self.session.rename_file(id, index, want).await;
-                if r.is_err() {
-                    break;
+                match self.session.rename_file(id, index, want).await {
+                    Ok(()) => renamed += 1,
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
                 }
-                renamed += 1;
             }
         }
         if renamed > 0 {
             self.invalidate_content(hash);
         }
-        r?;
+        if let Some(e) = first_err {
+            return Err(e.into());
+        }
         Ok(renamed)
     }
 
@@ -109,7 +126,7 @@ impl Daemon {
         };
         let Some(base) = files
             .get(index)
-            .and_then(|f| f.path.strip_suffix(sfx.as_str()))
+            .and_then(|f| strip_file_suffix(&f.path, sfx.as_str()))
         else {
             return;
         };
@@ -131,6 +148,7 @@ impl Daemon {
     pub(crate) fn spawn_suffix_change(self: &Arc<Self>, old: Option<String>, new: Option<String>) {
         let d = self.clone();
         tokio::spawn(async move {
+            let _guard = d.suffix_lock.lock().await;
             let torrents: Vec<(InfoHash, TorrentId)> =
                 d.state().torrents.iter().map(|(h, e)| (*h, e.id)).collect();
             let mut renamed = 0usize;

@@ -12,6 +12,10 @@ use quick_xml::events::{BytesStart, Event};
 
 /// Longest description kept, bytes.
 const MAX_DESCRIPTION: usize = 16 * 1024;
+/// Longest non-description text field kept, bytes.
+const MAX_FIELD: usize = 4 * 1024;
+/// Maximum XML nesting depth accepted.
+const MAX_DEPTH: usize = 64;
 /// Most items read from one document.
 const MAX_ITEMS: usize = 1000;
 
@@ -101,6 +105,29 @@ fn bounded(mut s: String, max: usize) -> String {
     s
 }
 
+fn push_capped(dst: &mut String, src: &str, max: usize) {
+    let rem = max.saturating_sub(dst.len());
+    if rem == 0 {
+        return;
+    }
+    if src.len() <= rem {
+        dst.push_str(src);
+    } else {
+        let mut end = rem;
+        while !src.is_char_boundary(end) {
+            end -= 1;
+        }
+        dst.push_str(&src[..end]);
+    }
+}
+
+fn has_other_prefix(e: &BytesStart<'_>) -> bool {
+    e.name().prefix().is_some_and(|p| {
+        let p = p.as_ref();
+        !p.eq_ignore_ascii_case("atom") && !p.eq_ignore_ascii_case("rss")
+    })
+}
+
 fn local(e: &BytesStart<'_>) -> String {
     e.local_name().as_ref().to_ascii_lowercase()
 }
@@ -142,16 +169,23 @@ fn attributes(name: &str, e: &BytesStart<'_>, item: &mut ParsedItem) {
         }
         "link" => {
             // Atom: `<link href="..." rel="..." type="..."/>`.
-            if let Some(href) = attr(e, "href") {
+            if let Some(href) = attr(e, "href").filter(|u| !u.is_empty()) {
                 let rel = attr(e, "rel");
                 let t = attr(e, "type");
                 let torrent = t
                     .as_deref()
                     .is_some_and(|t| t.eq_ignore_ascii_case("application/x-bittorrent"));
                 if rel.as_deref() == Some("enclosure") || torrent {
-                    item.enclosure = Some((href, t));
+                    if item.enclosure.is_none() || torrent {
+                        item.enclosure = Some((bounded(href, MAX_FIELD), t));
+                    }
+                    if item.size.is_none() {
+                        item.size = attr(e, "length")
+                            .and_then(|l| l.parse().ok())
+                            .filter(|&n| n > 0);
+                    }
                 } else if rel.is_none() || rel.as_deref() == Some("alternate") {
-                    item.link.get_or_insert(href);
+                    item.link.get_or_insert(bounded(href, MAX_FIELD));
                 }
             }
         }
@@ -161,8 +195,10 @@ fn attributes(name: &str, e: &BytesStart<'_>, item: &mut ParsedItem) {
                 return;
             };
             match n.to_ascii_lowercase().as_str() {
-                "size" => item.size = item.size.or_else(|| v.parse().ok()),
-                "magneturl" => item.magnet = item.magnet.clone().or(Some(v)),
+                "size" => item.size = item.size.or_else(|| v.parse().ok().filter(|&n| n > 0)),
+                "magneturl" if !v.is_empty() => {
+                    item.magnet.get_or_insert(bounded(v, MAX_FIELD));
+                }
                 _ => {}
             }
         }
@@ -170,50 +206,89 @@ fn attributes(name: &str, e: &BytesStart<'_>, item: &mut ParsedItem) {
     }
 }
 
-/// An element's text, once it closed.
-fn text(name: &str, parent: &str, grandparent: &str, t: String, item: &mut ParsedItem) -> bool {
-    let t = t.trim().to_string();
-    if t.is_empty() {
-        return true;
+/// An element's text, once it closed. Returns `None` if consumed, or
+/// `Some(t)` if unused (for nested markup inside Atom text elements).
+fn text(
+    name: &str,
+    prefixed: bool,
+    parent: &str,
+    grandparent: &str,
+    t: String,
+    item: &mut ParsedItem,
+) -> Option<String> {
+    let trimmed = t.trim();
+    if trimmed.is_empty() {
+        return None;
     }
     let in_item = matches!(parent, "item" | "entry");
     match name {
-        "title" if in_item => item.title = Some(t),
-        "link" if in_item => {
-            item.link.get_or_insert(t);
+        "title" if in_item && !prefixed => {
+            item.title = Some(bounded(trimmed.to_string(), MAX_FIELD))
         }
-        "guid" | "id" if in_item => item.id = Some(t),
-        "pubdate" | "published" if in_item => item.date = date(&t).or(item.date),
-        "updated" | "date" if in_item => item.date = item.date.or_else(|| date(&t)),
-        "description" | "summary" if in_item => {
-            item.description = Some(bounded(t, MAX_DESCRIPTION))
+        "link" if in_item && !prefixed => {
+            item.link
+                .get_or_insert(bounded(trimmed.to_string(), MAX_FIELD));
         }
-        "encoded" | "content" if in_item => {
+        "guid" | "id" if in_item && !prefixed => {
+            item.id = Some(bounded(trimmed.to_string(), MAX_FIELD));
+        }
+        "pubdate" | "published" if in_item && !prefixed => item.date = date(trimmed).or(item.date),
+        "updated" if in_item && !prefixed => item.date = item.date.or_else(|| date(trimmed)),
+        "date" if in_item => item.date = item.date.or_else(|| date(trimmed)),
+        "description" | "summary" if in_item && !prefixed => {
+            item.description = Some(bounded(trimmed.to_string(), MAX_DESCRIPTION))
+        }
+        "encoded" if in_item => {
             if item.description.is_none() {
-                item.description = Some(bounded(t, MAX_DESCRIPTION));
+                item.description = Some(bounded(trimmed.to_string(), MAX_DESCRIPTION));
             }
         }
-        "author" | "creator" if in_item => {
-            item.author.get_or_insert(t);
+        "content" if in_item && !prefixed => {
+            if item.description.is_none() {
+                item.description = Some(bounded(trimmed.to_string(), MAX_DESCRIPTION));
+            }
         }
-        "name" if parent == "author" && matches!(grandparent, "item" | "entry") => {
-            item.author.get_or_insert(t);
+        "author" if in_item && !prefixed => {
+            item.author
+                .get_or_insert(bounded(trimmed.to_string(), MAX_FIELD));
+        }
+        "creator" if in_item => {
+            item.author
+                .get_or_insert(bounded(trimmed.to_string(), MAX_FIELD));
+        }
+        "name" if !prefixed && parent == "author" && matches!(grandparent, "item" | "entry") => {
+            item.author
+                .get_or_insert(bounded(trimmed.to_string(), MAX_FIELD));
         }
         "magneturi" if in_item => {
-            item.magnet.get_or_insert(t);
+            item.magnet
+                .get_or_insert(bounded(trimmed.to_string(), MAX_FIELD));
         }
-        "contentlength" if in_item => item.size = item.size.or_else(|| t.parse().ok()),
-        _ => return false,
+        "contentlength" if in_item => {
+            item.size = item
+                .size
+                .or_else(|| trimmed.parse().ok().filter(|&n| n > 0))
+        }
+        _ => return Some(t),
     }
-    true
+    None
+}
+
+/// Whether `name` is an element whose child markup (XHTML in Atom) carries
+/// text that should bubble up into it.
+fn takes_markup(name: &str) -> bool {
+    matches!(
+        name,
+        "description" | "summary" | "content" | "encoded" | "title"
+    )
 }
 
 /// Parse a feed document.
 pub fn parse(bytes: &[u8]) -> Result<ParsedFeed, String> {
     let mut reader = Reader::from_reader(bytes);
     let mut feed = ParsedFeed::default();
-    // The open elements and the text gathered in each.
-    let mut stack: Vec<(String, String)> = Vec::new();
+    // The open elements: (local name, non-feed prefix, gathered text).
+    let mut stack: Vec<(String, bool, String)> = Vec::new();
     let mut item: Option<ParsedItem> = None;
     let mut buf = Vec::new();
     let mut seen_root = false;
@@ -223,47 +298,63 @@ pub fn parse(bytes: &[u8]) -> Result<ParsedFeed, String> {
             .map_err(|e| format!("not a feed: {e}"))?;
         match event {
             Event::Start(e) => {
+                if stack.len() >= MAX_DEPTH {
+                    return Err("not a feed: XML nesting is too deep".into());
+                }
                 let name = local(&e);
+                let prefixed = has_other_prefix(&e);
                 if stack.is_empty() {
                     if !matches!(name.as_str(), "rss" | "feed" | "rdf") {
                         return Err(format!("not a feed: the document is <{name}>"));
                     }
                     seen_root = true;
                 }
-                if matches!(name.as_str(), "item" | "entry") {
+                if matches!(name.as_str(), "item" | "entry") && !prefixed {
                     item = Some(ParsedItem::default());
-                } else if let Some(it) = item.as_mut() {
+                } else if let Some(it) = item.as_mut()
+                    && stack
+                        .last()
+                        .is_some_and(|(p, _, _)| matches!(p.as_str(), "item" | "entry"))
+                {
                     attributes(&name, &e, it);
                 }
-                stack.push((name, String::new()));
+                stack.push((name, prefixed, String::new()));
             }
             Event::Empty(e) => {
-                if let Some(it) = item.as_mut() {
+                if let Some(it) = item.as_mut()
+                    && stack
+                        .last()
+                        .is_some_and(|(p, _, _)| matches!(p.as_str(), "item" | "entry"))
+                {
                     attributes(&local(&e), &e, it);
                 }
             }
             Event::Text(t) => {
-                if let Some((_, s)) = stack.last_mut() {
-                    s.push_str(&t.into_inner());
+                if let Some((_, _, s)) = stack.last_mut() {
+                    push_capped(s, &t.into_inner(), MAX_DESCRIPTION + 64);
                 }
             }
             Event::CData(c) => {
-                if let Some((_, s)) = stack.last_mut() {
-                    s.push_str(&c.into_inner());
+                if let Some((_, _, s)) = stack.last_mut() {
+                    push_capped(s, &c.into_inner(), MAX_DESCRIPTION + 64);
                 }
             }
             Event::GeneralRef(r) => {
-                if let Some((_, s)) = stack.last_mut() {
+                if let Some((_, _, s)) = stack.last_mut()
+                    && s.len() < MAX_DESCRIPTION + 64
+                {
                     match r.resolve_char_ref() {
                         Ok(Some(c)) => s.push(c),
                         _ => {
                             let name = r.into_inner();
                             match resolve_predefined_entity(&name) {
-                                Some(v) => s.push_str(v),
+                                Some(v) => push_capped(s, v, MAX_DESCRIPTION + 64),
                                 None => {
                                     s.push('&');
-                                    s.push_str(&name);
-                                    s.push(';');
+                                    push_capped(s, &name, MAX_DESCRIPTION + 64);
+                                    if s.len() < MAX_DESCRIPTION + 64 {
+                                        s.push(';');
+                                    }
                                 }
                             }
                         }
@@ -271,16 +362,15 @@ pub fn parse(bytes: &[u8]) -> Result<ParsedFeed, String> {
                 }
             }
             Event::End(_) => {
-                let Some((name, t)) = stack.pop() else {
+                let Some((name, prefixed, t)) = stack.pop() else {
                     continue;
                 };
-                let parent = stack.last().map_or("", |(n, _)| n.as_str()).to_string();
+                let parent = stack.last().map_or("", |(n, _, _)| n.as_str());
                 let grandparent = stack
                     .len()
                     .checked_sub(2)
-                    .map_or("", |i| stack[i].0.as_str())
-                    .to_string();
-                if matches!(name.as_str(), "item" | "entry") {
+                    .map_or("", |i| stack[i].0.as_str());
+                if matches!(name.as_str(), "item" | "entry") && !prefixed {
                     if let Some(it) = item.take()
                         && (it.title.is_some() || it.torrent_url().is_some())
                         && feed.items.len() < MAX_ITEMS
@@ -289,18 +379,24 @@ pub fn parse(bytes: &[u8]) -> Result<ParsedFeed, String> {
                     }
                     continue;
                 }
-                if name == "title" && matches!(parent.as_str(), "channel" | "feed") {
-                    feed.title = Some(t.trim().to_string()).filter(|t| !t.is_empty());
+                if name == "title" && !prefixed && matches!(parent, "channel" | "feed") {
+                    feed.title =
+                        Some(bounded(t.trim().to_string(), MAX_FIELD)).filter(|t| !t.is_empty());
                     continue;
                 }
-                let used = match item.as_mut() {
-                    Some(it) => text(&name, &parent, &grandparent, t.clone(), it),
-                    None => false,
+                let unused = match item.as_mut() {
+                    Some(it) => text(&name, prefixed, parent, grandparent, t, it),
+                    None => Some(t),
                 };
                 // Markup inside a text element (XHTML in Atom): its text
-                // belongs to the enclosing element.
-                if !used && let Some((_, s)) = stack.last_mut() {
-                    s.push_str(&t);
+                // belongs to the enclosing element, never bubbled into container
+                // elements like `<item>` or `<rss>`.
+                if let Some(t) = unused
+                    && !t.is_empty()
+                    && stack.iter().any(|(n, _, _)| takes_markup(n))
+                    && let Some((_, _, s)) = stack.last_mut()
+                {
+                    push_capped(s, &t, MAX_DESCRIPTION + 64);
                 }
             }
             Event::Eof => break,
@@ -388,5 +484,49 @@ mod tests {
         let f = parse(b"<rss><channel><title>t</title><item><title>x</title>").unwrap();
         assert_eq!(f.title.as_deref(), Some("t"));
         assert!(f.items.is_empty());
+        // Deeply nested XML is refused rather than exploding memory or stack.
+        let deep = format!(
+            "<rss>{}{}</rss>",
+            "<a>".repeat(MAX_DEPTH + 10),
+            "</a>".repeat(MAX_DEPTH + 10)
+        );
+        assert!(parse(deep.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn prefixed_extensions_and_empty_attrs_do_not_clobber_fields() {
+        let doc = br#"<rss xmlns:media="http://search.yahoo.com/mrss/"
+                          xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd"
+                          xmlns:torznab="http://torznab.com/schemas/2015/feed">
+            <channel><title>Feed</title><item>
+                <title>Real Title</title>
+                <media:title>Thumbnail Title</media:title>
+                <description>Real Desc</description>
+                <itunes:summary>Podcast Summary</itunes:summary>
+                <torznab:attr name="size" value="0"/>
+                <torznab:attr name="magneturl" value=""/>
+                <enclosure url="https://ex.test/file.torrent" type="application/x-bittorrent" length="42"/>
+            </item></channel></rss>"#;
+        let f = parse(doc).unwrap();
+        let it = &f.items[0];
+        assert_eq!(it.title.as_deref(), Some("Real Title"));
+        assert_eq!(it.description.as_deref(), Some("Real Desc"));
+        assert_eq!(it.magnet, None);
+        assert_eq!(it.size, Some(42));
+
+        let atom = br#"<feed xmlns="http://www.w3.org/2005/Atom"><entry>
+            <title>Atom Item</title>
+            <link rel="enclosure" href=""/>
+            <link rel="enclosure" type="image/png" href="https://ex.test/cover.png"/>
+            <link rel="enclosure" type="application/x-bittorrent" href="https://ex.test/a.torrent" length="123"/>
+            <link rel="enclosure" type="image/jpeg" href="https://ex.test/thumb.jpg"/>
+        </entry></feed>"#;
+        let f = parse(atom).unwrap();
+        let it = &f.items[0];
+        assert_eq!(
+            it.torrent_url().as_deref(),
+            Some("https://ex.test/a.torrent")
+        );
+        assert_eq!(it.size, Some(123));
     }
 }

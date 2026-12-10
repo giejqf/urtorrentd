@@ -44,6 +44,12 @@ pub(crate) struct Preview {
     swarm: (Option<u32>, Option<u32>),
 }
 
+impl Preview {
+    pub(crate) fn id_opt(&self) -> Option<TorrentId> {
+        self.id
+    }
+}
+
 /// What a fetching preview's engine torrent says about its swarm.
 #[derive(Debug, Clone, Copy, Default)]
 struct Live {
@@ -88,16 +94,46 @@ impl Daemon {
                     format!("torrent {} is already added", hex(&hash)),
                 ));
             }
-            let exists = {
-                let st = self.state();
-                if !st.previews.contains_key(&hash) && st.previews.len() >= MAX_PREVIEWS {
-                    return Err(ApiError::new(
-                        StatusCode::CONFLICT,
-                        ErrorCode::Busy,
-                        format!("{MAX_PREVIEWS} previews at once at most; delete some"),
-                    ));
+            // Evict any expired previews before checking the capacity cap, and
+            // allow replacing a Failed preview.
+            let (evict, exists) = {
+                let mut st = self.state();
+                let mut evict = Vec::new();
+                let old: Vec<InfoHash> = st
+                    .previews
+                    .iter()
+                    .filter(|(_, p)| p.touched.elapsed() >= PREVIEW_TTL)
+                    .map(|(h, _)| *h)
+                    .collect();
+                for h in old {
+                    if let Some(p) = st.previews.remove(&h)
+                        && let Some(id) = p.id
+                    {
+                        evict.push(id);
+                    }
                 }
-                st.previews.contains_key(&hash)
+                if st.previews.get(&hash).is_some_and(|p| p.error.is_some())
+                    && let Some(p) = st.previews.remove(&hash)
+                    && let Some(id) = p.id
+                {
+                    evict.push(id);
+                }
+                let exists = st.previews.contains_key(&hash);
+                if !exists && st.previews.len() >= MAX_PREVIEWS {
+                    (evict, None)
+                } else {
+                    (evict, Some(exists))
+                }
+            };
+            for id in evict {
+                self.drop_engine_preview(Some(id)).await;
+            }
+            let Some(exists) = exists else {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    ErrorCode::Busy,
+                    format!("{MAX_PREVIEWS} previews at once at most; delete some"),
+                ));
             };
             if !exists {
                 let (id, metainfo) = match p.source {
@@ -107,7 +143,13 @@ impl Daemon {
                         let add = AddTorrent::magnet(uri, dir)
                             .hold_after_metadata(true)
                             .auto_managed(false);
-                        (Some(self.session.add_torrent(add).await?), None)
+                        let session = self.session.clone();
+                        // Spawn the engine add so client disconnect cannot cancel
+                        // between add_torrent and previews.insert, leaking a torrent.
+                        let id = tokio::spawn(async move { session.add_torrent(add).await })
+                            .await
+                            .map_err(|e| ApiError::internal(e.to_string()))??;
+                        (Some(id), None)
                     }
                 };
                 self.state().previews.insert(
@@ -122,6 +164,17 @@ impl Daemon {
                         swarm: (None, None),
                     },
                 );
+                // If metadata or an error arrived before `previews.insert` ran,
+                // handle it now so the preview never stalls in `Fetching`.
+                if let Some(id) = id
+                    && let Ok(s) = self.session.status(id).await
+                {
+                    if s.has_metadata {
+                        self.preview_metadata(id).await;
+                    } else if let Some(err) = s.error {
+                        self.preview_failed(id, &err).await;
+                    }
+                }
             }
         }
         self.preview(&hex(&hash)).await
@@ -253,7 +306,9 @@ impl Daemon {
             .unwrap_or_default();
         self.drop_engine_preview(Some(id)).await;
         let mut st = self.state();
-        if let Some(p) = st.previews.get_mut(&hash) {
+        if let Some(p) = st.previews.get_mut(&hash)
+            && p.id == Some(id)
+        {
             p.id = None;
             p.swarm = swarm;
             match file {
@@ -271,7 +326,9 @@ impl Daemon {
             return false;
         };
         self.drop_engine_preview(Some(id)).await;
-        if let Some(p) = self.state().previews.get_mut(&hash) {
+        if let Some(p) = self.state().previews.get_mut(&hash)
+            && p.id == Some(id)
+        {
             p.id = None;
             p.error = Some(error.to_string());
         }
@@ -280,6 +337,7 @@ impl Daemon {
 
     /// Drop the previews nobody read for [`PREVIEW_TTL`] (the tick).
     pub(crate) async fn expire_previews(&self) {
+        let _ops = self.ops.lock().await;
         let expired: Vec<Option<TorrentId>> = {
             let mut st = self.state();
             let old: Vec<InfoHash> = st

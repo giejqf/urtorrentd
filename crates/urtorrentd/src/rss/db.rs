@@ -124,7 +124,9 @@ pub fn insert_feed(
     .map_err(db_err)
 }
 
-/// Change a feed (the fields given).
+/// Change a feed (the fields given). When `clear_cache` is true (the URL
+/// changed), the old validators, title and error are dropped so the next
+/// refresh starts clean.
 pub fn update_feed(
     tx: &Transaction<'_>,
     id: u32,
@@ -132,15 +134,42 @@ pub fn update_feed(
     name: Option<&str>,
     folder: Option<&str>,
     refresh_interval: Option<u64>,
+    clear_cache: bool,
 ) -> io::Result<()> {
     if let Some(f) = folder {
         ensure_folder(tx, f)?;
     }
-    tx.execute(
-        "UPDATE rss_feeds SET url = ?2, name = ?3, folder = ?4, refresh_interval = ?5 WHERE id = ?1",
-        params![id, url, name, folder, refresh_interval],
-    )
-    .map_err(db_err)?;
+    if clear_cache {
+        tx.execute(
+            "UPDATE rss_feeds
+             SET url = ?2, name = ?3, folder = ?4, refresh_interval = ?5,
+                 title = NULL, error = NULL, etag = NULL, last_modified = NULL
+             WHERE id = ?1",
+            params![id, url, name, folder, refresh_interval],
+        )
+        .map_err(db_err)?;
+    } else {
+        tx.execute(
+            "UPDATE rss_feeds SET url = ?2, name = ?3, folder = ?4, refresh_interval = ?5 WHERE id = ?1",
+            params![id, url, name, folder, refresh_interval],
+        )
+        .map_err(db_err)?;
+    }
+    Ok(())
+}
+
+/// Drop deleted feed ids from every stored rule's feed list.
+pub fn prune_rule_feeds(tx: &Transaction<'_>, removed: &[u32]) -> io::Result<()> {
+    if removed.is_empty() {
+        return Ok(());
+    }
+    for mut r in rules(tx)? {
+        let before = r.feeds.len();
+        r.feeds.retain(|id| !removed.contains(id));
+        if r.feeds.len() != before {
+            put_rule(tx, &r)?;
+        }
+    }
     Ok(())
 }
 
@@ -216,57 +245,75 @@ pub fn remove_folder(tx: &Transaction<'_>, path: &str) -> io::Result<Option<Vec<
 
 /// Move a folder with what is in it; `false` if there was no such folder.
 pub fn move_folder(tx: &Transaction<'_>, from: &str, to: &str) -> io::Result<bool> {
-    let exists: bool = tx
-        .query_row(
-            "SELECT count(*) > 0 FROM rss_folders WHERE path = ?1",
-            params![from],
-            |r| r.get(0),
-        )
-        .map_err(db_err)?;
-    if !exists {
+    let old_paths: Vec<String> = {
+        let mut stmt = tx
+            .prepare(&format!(
+                "SELECT path FROM rss_folders WHERE {}",
+                under("path")
+            ))
+            .map_err(db_err)?;
+        stmt.query_map(params![from], |r| r.get(0))
+            .map_err(db_err)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(db_err)?
+    };
+    if !old_paths.iter().any(|p| p == from) {
         return Ok(false);
     }
-    ensure_folder(tx, to)?;
-    for (table, col) in [("rss_folders", "path"), ("rss_feeds", "folder")] {
-        tx.execute(
-            &format!(
-                "UPDATE OR IGNORE {table} SET {col} = ?2 || substr({col}, length(?1) + 1)
-                 WHERE {col} IS NOT NULL AND {}",
-                under(col)
-            ),
-            params![from, to],
-        )
-        .map_err(db_err)?;
-    }
-    // Paths that already existed under `to` were kept; drop the old ones.
+    // Rewrite feed folders first, then replace the folder rows without
+    // colliding when `to` is an ancestor of `from` (e.g. `a/b` -> `a` with `a/b/b`).
+    tx.execute(
+        &format!(
+            "UPDATE rss_feeds SET folder = ?2 || substr(folder, length(?1) + 1)
+             WHERE folder IS NOT NULL AND {}",
+            under("folder")
+        ),
+        params![from, to],
+    )
+    .map_err(db_err)?;
     tx.execute(
         &format!("DELETE FROM rss_folders WHERE {}", under("path")),
         params![from],
     )
     .map_err(db_err)?;
+    ensure_folder(tx, to)?;
+    for p in old_paths {
+        let new_path = format!("{to}{}", &p[from.len()..]);
+        tx.execute(
+            "INSERT INTO rss_folders (path) VALUES (?1) ON CONFLICT DO NOTHING",
+            params![new_path],
+        )
+        .map_err(db_err)?;
+    }
     Ok(true)
 }
 
 /// Record a refresh: the feed's title and validators, and its items (new
 /// ones added, known ones updated, the oldest beyond `keep` dropped).
-/// Returns the ids of the new articles.
+/// Returns `None` if the feed was deleted or its URL changed in the meantime,
+/// or `Some(new_ids)` otherwise.
 #[allow(clippy::too_many_arguments)]
 pub fn save_refresh(
     tx: &Transaction<'_>,
     feed: u32,
+    url: &str,
     now: u64,
     title: Option<&str>,
     etag: Option<&str>,
     last_modified: Option<&str>,
     items: &[ParsedItem],
     keep: u32,
-) -> io::Result<Vec<String>> {
-    tx.execute(
-        "UPDATE rss_feeds SET title = coalesce(?2, title), last_refresh = ?3, error = NULL,
-             etag = ?4, last_modified = ?5 WHERE id = ?1",
-        params![feed, title, now, etag, last_modified],
-    )
-    .map_err(db_err)?;
+) -> io::Result<Option<Vec<String>>> {
+    let updated = tx
+        .execute(
+            "UPDATE rss_feeds SET title = coalesce(?2, title), last_refresh = ?3, error = NULL,
+                 etag = ?4, last_modified = ?5 WHERE id = ?1 AND url = ?6",
+            params![feed, title, now, etag, last_modified, url],
+        )
+        .map_err(db_err)?;
+    if updated == 0 {
+        return Ok(None);
+    }
     let mut seq: u64 = tx
         .query_row("SELECT coalesce(max(seq), 0) FROM rss_articles", [], |r| {
             r.get(0)
@@ -346,14 +393,14 @@ pub fn save_refresh(
             kept.push(id);
         }
     }
-    Ok(kept)
+    Ok(Some(kept))
 }
 
-/// Record a failed refresh.
-pub fn save_error(c: &Connection, feed: u32, now: u64, error: &str) -> io::Result<()> {
+/// Record a failed refresh (no-op if the feed was deleted or its URL changed).
+pub fn save_error(c: &Connection, feed: u32, url: &str, now: u64, error: &str) -> io::Result<()> {
     c.execute(
-        "UPDATE rss_feeds SET last_refresh = ?2, error = ?3 WHERE id = ?1",
-        params![feed, now, error],
+        "UPDATE rss_feeds SET last_refresh = ?2, error = ?3 WHERE id = ?1 AND url = ?4",
+        params![feed, now, error, url],
     )
     .map_err(db_err)?;
     Ok(())

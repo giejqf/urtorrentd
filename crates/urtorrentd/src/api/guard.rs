@@ -57,6 +57,12 @@ pub(crate) struct Client {
     /// trusted proxy: the real client is unknown, so no address-based
     /// exemption from authentication applies.
     pub forwarded_by_untrusted: bool,
+    /// `X-Forwarded-For` from a trusted proxy could not be parsed to a client
+    /// address: fail closed on address-based authentication exemptions.
+    pub xff_invalid: bool,
+    /// `Host` (or `X-Forwarded-Host` from a trusted proxy) was present but not
+    /// valid UTF-8.
+    pub host_invalid: bool,
 }
 
 /// Headers a reverse proxy adds to name the client.
@@ -68,10 +74,13 @@ const FORWARDING_HEADERS: [&str; 3] = ["x-forwarded-for", "x-real-ip", "forwarde
 /// and `X-Forwarded-Proto` the scheme; otherwise the connection and `Host`
 /// do.
 pub(crate) fn forwarded(headers: &HeaderMap, peer: Option<IpAddr>, trusted: &[Cidr]) -> Client {
-    let host = headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
+    let (host, raw_host_invalid) = match headers.get(header::HOST) {
+        Some(v) => match v.to_str() {
+            Ok(s) => (Some(s.to_string()), false),
+            Err(_) => (None, true),
+        },
+        None => (None, false),
+    };
     let is_trusted = |ip: IpAddr| trusted.iter().any(|c| c.contains(ip));
     if !peer.is_some_and(is_trusted) {
         return Client {
@@ -79,45 +88,71 @@ pub(crate) fn forwarded(headers: &HeaderMap, peer: Option<IpAddr>, trusted: &[Ci
             host,
             https: false,
             forwarded_by_untrusted: FORWARDING_HEADERS.iter().any(|h| headers.contains_key(*h)),
+            xff_invalid: false,
+            host_invalid: raw_host_invalid,
         };
     }
     // Read from the right: those entries were added by the trusted proxies;
     // anything left of the first address that is not theirs (or of an entry
     // that does not parse) the client may have made up.
-    let entries: Vec<&str> = headers
-        .get_all("x-forwarded-for")
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .collect();
+    let mut xff_invalid = false;
+    let mut entries: Vec<&str> = Vec::new();
+    for v in headers.get_all("x-forwarded-for") {
+        match v.to_str() {
+            Ok(s) => entries.extend(s.split(',')),
+            Err(_) => xff_invalid = true,
+        }
+    }
     let mut ip = peer;
+    let mut parsed_any = false;
     for e in entries.iter().rev() {
         let Ok(hop) = e.trim().parse::<IpAddr>() else {
+            if !parsed_any {
+                xff_invalid = true;
+            }
             break;
         };
+        parsed_any = true;
         let hop = normalize_ip(hop);
         ip = Some(hop);
         if !is_trusted(hop) {
             break;
         }
     }
-    let host = headers
-        .get("x-forwarded-host")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .map(|h| h.trim().to_string())
-        .filter(|h| !h.is_empty())
-        .or(host);
-    let https = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .is_some_and(|p| p.trim().eq_ignore_ascii_case("https"));
+    // Read rightmost entry from `X-Forwarded-Host` and `X-Forwarded-Proto`
+    // (matching `X-Forwarded-For`: the trusted proxy appends on the right).
+    let mut xfh_invalid = false;
+    let mut xfh: Option<String> = None;
+    for v in headers.get_all("x-forwarded-host") {
+        match v.to_str() {
+            Ok(s) => {
+                if let Some(h) = s.split(',').rev().map(str::trim).find(|h| !h.is_empty()) {
+                    xfh = Some(h.to_string());
+                }
+            }
+            Err(_) => xfh_invalid = true,
+        }
+    }
+    let (host, host_invalid) = match xfh {
+        Some(h) => (Some(h), xfh_invalid),
+        None if xfh_invalid => (None, true),
+        None => (host, raw_host_invalid),
+    };
+    let mut https = false;
+    for v in headers.get_all("x-forwarded-proto") {
+        if let Ok(s) = v.to_str()
+            && let Some(p) = s.split(',').rev().map(str::trim).find(|p| !p.is_empty())
+        {
+            https = p.eq_ignore_ascii_case("https");
+        }
+    }
     Client {
         ip,
         host,
         https,
         forwarded_by_untrusted: false,
+        xff_invalid,
+        host_invalid,
     }
 }
 
@@ -143,22 +178,36 @@ impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
     }
 }
 
-fn host_part(authority: &str) -> &str {
+fn host_part(authority: &str) -> Option<&str> {
     if let Some(rest) = authority.strip_prefix('[') {
-        return rest.split(']').next().unwrap_or(rest);
+        let (h, after) = rest.split_once(']')?;
+        if after.is_empty()
+            || after
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+        {
+            return Some(h);
+        }
+        return None;
     }
     match authority.rsplit_once(':') {
-        Some((h, port)) if port.chars().all(|c| c.is_ascii_digit()) => h,
-        _ => authority,
+        Some((h, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => Some(h),
+        Some(_) => None,
+        None => Some(authority),
     }
 }
 
 /// Whether a `Host` header value is acceptable: IP addresses always are,
 /// names only when listed (`*`, `*.domain`, or exact).
 pub(crate) fn host_allowed(host_header: &str, allowed: &[String]) -> bool {
-    let host = host_part(host_header.trim());
+    let Some(host) = host_part(host_header.trim()) else {
+        return false;
+    };
     if host.parse::<IpAddr>().is_ok() {
         return true;
+    }
+    if host.is_empty() || host.contains(':') {
+        return false;
     }
     let host = host.to_ascii_lowercase();
     allowed.iter().any(|a| {
@@ -182,14 +231,18 @@ pub(crate) fn cross_origin(headers: &HeaderMap, host: Option<&str>, allowed: &[S
     if super::cors::listed_origin(headers, allowed).is_some() {
         return false;
     }
-    let origin = headers
+    let Some(raw) = headers
         .get(header::ORIGIN)
         .or_else(|| headers.get(header::REFERER))
-        .and_then(|v| v.to_str().ok());
-    match (origin, host) {
-        (Some(o), Some(h)) => authority_of(o).is_none_or(|a| !a.eq_ignore_ascii_case(h)),
-        (Some(_), None) => true,
-        _ => false,
+    else {
+        return false;
+    };
+    let Ok(origin) = raw.to_str() else {
+        return true;
+    };
+    match host {
+        Some(h) => authority_of(origin).is_none_or(|a| !a.eq_ignore_ascii_case(h)),
+        None => true,
     }
 }
 
@@ -219,9 +272,8 @@ fn refuse(status: StatusCode, code: ErrorCode, message: &str) -> Response {
     ApiError::new(status, code, message).into_response()
 }
 
-/// For every request: work out the client (through trusted proxies), then
-/// refuse banned addresses and unexpected `Host` names.
-pub(crate) async fn gate(State(d): State<Arc<Daemon>>, mut req: Request, next: Next) -> Response {
+/// Evaluate the gate checks (trusted proxies, IP ban, `Host` allowlist).
+pub(crate) fn check_gate(d: &Daemon, req: &Request) -> Result<Client, ApiError> {
     let (allowed, trusted) = {
         let st = d.state();
         let trusted: Vec<Cidr> = st
@@ -233,25 +285,38 @@ pub(crate) async fn gate(State(d): State<Arc<Daemon>>, mut req: Request, next: N
         (st.settings.api_allowed_hosts.clone(), trusted)
     };
     let client = forwarded(req.headers(), peer_ip(req.extensions()), &trusted);
-    req.extensions_mut().insert(client.clone());
     if let Some(ip) = client.ip
         && d.auth.is_banned(ip)
     {
-        return refuse(
+        return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             ErrorCode::Banned,
             "this address is banned after too many failed logins",
-        );
+        ));
     }
-    if let Some(host) = &client.host
-        && !host_allowed(host, &allowed)
+    if client.host_invalid
+        || client
+            .host
+            .as_deref()
+            .is_some_and(|h| !host_allowed(h, &allowed))
     {
-        return refuse(
+        return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             ErrorCode::HostNotAllowed,
             "the Host header names a host that is not allowed",
-        );
+        ));
     }
+    Ok(client)
+}
+
+/// For every request: work out the client (through trusted proxies), then
+/// refuse banned addresses and unexpected `Host` names.
+pub(crate) async fn gate(State(d): State<Arc<Daemon>>, mut req: Request, next: Next) -> Response {
+    let client = match check_gate(&d, &req) {
+        Ok(c) => c,
+        Err(err) => return err.into_response(),
+    };
+    req.extensions_mut().insert(client);
     next.run(req).await
 }
 
@@ -297,7 +362,11 @@ pub(crate) async fn authenticate(
             ),
         );
     }
-    let bypass = exempt && !relayed;
+    let xff_invalid = req
+        .extensions()
+        .get::<Client>()
+        .is_some_and(|c| c.xff_invalid);
+    let bypass = exempt && !relayed && !xff_invalid;
     let principal = if bypass {
         Principal::Bypass
     } else if let Some(key) = bearer(req.headers()) {
@@ -393,7 +462,13 @@ pub(crate) fn check(
     };
     let host_check = match &host {
         None => HostCheck::None,
-        Some(h) if host_part(h.trim()).parse::<IpAddr>().is_ok() => HostCheck::Address,
+        Some(h)
+            if host_part(h.trim())
+                .and_then(|hp| hp.parse::<IpAddr>().ok())
+                .is_some() =>
+        {
+            HostCheck::Address
+        }
         Some(_) => HostCheck::Allowed,
     };
     let auth = match parts.get::<Principal>() {
@@ -429,6 +504,7 @@ pub(crate) fn check(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
@@ -530,5 +606,32 @@ mod tests {
             HeaderValue::from_static("127.0.0.1, garbage, 198.51.100.7"),
         );
         assert_eq!(forwarded(&h, ip("10.0.0.1"), &proxy).ip, ip("198.51.100.7"));
+        // Invalid rightmost hop flags `xff_invalid` so local bypass fails closed.
+        h.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("127.0.0.1, garbage"),
+        );
+        let c = forwarded(&h, ip("10.0.0.1"), &proxy);
+        assert!(c.xff_invalid);
+        // Rightmost X-Forwarded-Proto and X-Forwarded-Host win over spoofed left entries.
+        h.insert("x-forwarded-proto", HeaderValue::from_static("https, http"));
+        h.insert(
+            "x-forwarded-host",
+            HeaderValue::from_static("evil.test, torrents.example"),
+        );
+        let c = forwarded(&h, ip("10.0.0.1"), &proxy);
+        assert!(!c.https);
+        assert_eq!(c.host.as_deref(), Some("torrents.example"));
+        h.insert("x-forwarded-proto", HeaderValue::from_static("http, https"));
+        assert!(forwarded(&h, ip("10.0.0.1"), &proxy).https);
+        // Strict host_part rejects trailing garbage after bracketed IPv6.
+        assert!(!host_allowed("[::1]evil.com", &["localhost".to_string()]));
+        // Non-UTF-8 Host or Origin fails closed.
+        let mut bad = HeaderMap::new();
+        bad.insert(header::HOST, HeaderValue::from_bytes(b"\xff").unwrap());
+        assert!(forwarded(&bad, ip("127.0.0.1"), &[]).host_invalid);
+        let mut bad_origin = HeaderMap::new();
+        bad_origin.insert(header::ORIGIN, HeaderValue::from_bytes(b"\xff").unwrap());
+        assert!(cross_origin(&bad_origin, Some("localhost:8080"), &[]));
     }
 }

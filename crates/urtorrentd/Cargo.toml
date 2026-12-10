@@ -21,7 +21,7 @@ web-ui = []
 # The library, through its facade only (AGENTS.md rule 5), from crates.io: the
 # oldest release the daemon is tested against. It is 0.x, so the caret
 # requirement pins the minor (AGENTS.md 4.1).
-urtorrent = "0.14.3"
+urtorrent = "0.14.4"
 # HTTP API. tokio's runtime is fine here: it serves the API, never torrent I/O (AGENTS.md 4.2).
 axum = { version = "0.8", features = ["macros"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "time", "net"] }
@@ -39,24 +39,22 @@ clap = { version = "4", features = ["derive", "env"] }
 # Adding torrents from http(s) URLs; rustls like the library (no OpenSSL).
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2"] }
 # Passwords (argon2) and API keys (SHA-256) are stored hashed.
-argon2 = { version = "0.5", features = ["std"] }
-sha2 = "0.10"
-hmac = "0.12"
+argon2 = "0.6"
+sha2 = "0.11"
+hmac = "0.13"
 quick-xml = "0.42"
 if-addrs = "0.15"
 regex = "1"
 jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-always"] }
-getrandom = "0.3"
+getrandom = "0.4"
 # .torrent files travel as base64 in JSON bodies.
-base64 = "0.22"
+base64 = "0.23"
 # The daemon's state: one SQLite database (ADR 0004); SQLite is compiled in.
 rusqlite = { version = "0.40", default-features = false, features = ["bundled", "cache", "fallible_uint"] }
 maxminddb = { version = "0.32", default-features = false }
 # DB-IP Lite downloads are gzipped (ADR 0009); the pure-Rust backend is
-# miniz_oxide, already in the tree through urtorrent. Cargo.lock keeps 1.1.9,
-# the last on miniz_oxide 0.8 as urtorrent is (1.1.10 brings a second copy,
-# 0.9): update it with urtorrent.
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# miniz_oxide, already in the tree through urtorrent.
+flate2 = { version = "1.1.10", default-features = false, features = ["rust_backend"] }
 # statvfs for free disk space; uname, sysinfo and getrlimit for GET /app/system;
 # all without unsafe code.
 rustix = { version = "1", features = ["fs", "process", "system"] }
@@ -66,5 +64,5 @@ tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 jsonschema = { version = "0.33", default-features = false }
-sha1 = "0.10"
+sha1 = "0.11"
 reqwest = { version = "0.13", default-features = false, features = ["json"] }

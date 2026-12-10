@@ -106,11 +106,16 @@ fn check_name(name: Option<String>) -> ApiResult<Option<String>> {
 
 fn check_interval(i: Option<u64>) -> ApiResult<Option<u64>> {
     match i {
-        Some(s) if s < 60 => Err(ApiError::bad_request(
-            "refresh_interval is at least 60 seconds",
+        Some(s) if !(60..=31_536_000).contains(&s) => Err(ApiError::bad_request(
+            "refresh_interval must be 60 to 31536000 seconds",
         )),
         i => Ok(i),
     }
+}
+
+fn dedup_feeds(feeds: Vec<u32>) -> Vec<u32> {
+    let mut seen = HashSet::new();
+    feeds.into_iter().filter(|id| seen.insert(*id)).collect()
 }
 
 fn no_feed(id: u32) -> ApiError {
@@ -325,7 +330,15 @@ impl Daemon {
         };
         let changed_url = url != old.url;
         self.rss_write(move |tx| {
-            db::update_feed(tx, id, &url, name.as_deref(), folder.as_deref(), interval)
+            db::update_feed(
+                tx,
+                id,
+                &url,
+                name.as_deref(),
+                folder.as_deref(),
+                interval,
+                changed_url,
+            )
         })
         .await?;
         if changed_url {
@@ -336,9 +349,23 @@ impl Daemon {
 
     /// Remove a feed and its articles.
     pub(crate) async fn delete_rss_feed(&self, id: u32) -> ApiResult<()> {
+        // Lock order: `rss_rules_lock` before `ops` (matches `run_rules`).
+        let _rules = self.rss_rules_lock.lock().await;
         let _ops = self.ops.lock().await;
-        if self.rss_write(move |tx| db::delete_feed(tx, id)).await? {
-            self.rss().skip_rules.remove(&id);
+        let deleted = self
+            .rss_write(move |tx| {
+                if db::delete_feed(tx, id)? {
+                    db::prune_rule_feeds(tx, &[id])?;
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            })
+            .await?;
+        if deleted {
+            let mut st = self.rss();
+            st.skip_rules.remove(&id);
+            st.wanted.remove(&id);
             Ok(())
         } else {
             Err(no_feed(id))
@@ -434,13 +461,28 @@ impl Daemon {
     /// Remove a folder with its subfolders and feeds.
     pub(crate) async fn remove_rss_folder(&self, path: &str) -> ApiResult<()> {
         let path = check_folder(path)?;
+        // Lock order: `rss_rules_lock` before `ops` (matches `run_rules`).
+        let _rules = self.rss_rules_lock.lock().await;
         let _ops = self.ops.lock().await;
         let shown = path.clone();
         match self
-            .rss_write(move |tx| db::remove_folder(tx, &path))
+            .rss_write(move |tx| {
+                let Some(ids) = db::remove_folder(tx, &path)? else {
+                    return Ok(None);
+                };
+                db::prune_rule_feeds(tx, &ids)?;
+                Ok(Some(ids))
+            })
             .await?
         {
-            Some(_) => Ok(()),
+            Some(ids) => {
+                let mut st = self.rss();
+                for id in ids {
+                    st.skip_rules.remove(&id);
+                    st.wanted.remove(&id);
+                }
+                Ok(())
+            }
             None => Err(ApiError::not_found(format!("no folder {shown:?}"))),
         }
     }
@@ -497,7 +539,7 @@ impl Daemon {
             use_regex: req.use_regex,
             episode_filter: req.episode_filter,
             smart_filter: req.smart_filter,
-            feeds: req.feeds,
+            feeds: dedup_feeds(req.feeds),
             ignore_days: req.ignore_days,
             add_options: req.add_options,
             last_match: keep.as_ref().and_then(|o| o.last_match),
@@ -514,7 +556,7 @@ impl Daemon {
             return Err(ApiError::bad_request(format!("no feed {f}")));
         }
         let stored = rule.clone();
-        self.rss_read(move |c| db::put_rule(c, &stored)).await?;
+        self.rss_write(move |tx| db::put_rule(tx, &stored)).await?;
         drop(lock);
         if self.settings().rss_auto_download && rule.enabled {
             let d = self.clone();
@@ -556,7 +598,7 @@ impl Daemon {
     pub(crate) async fn delete_rss_rule(&self, name: &str) -> ApiResult<()> {
         let _lock = self.rss_rules_lock.lock().await;
         let key = name.to_string();
-        if self.rss_read(move |c| db::delete_rule(c, &key)).await? {
+        if self.rss_write(move |tx| db::delete_rule(tx, &key)).await? {
             Ok(())
         } else {
             Err(no_rule(name))
@@ -572,7 +614,7 @@ impl Daemon {
         rule.ignore_days = 0;
         rule.matched_episodes.clear();
         let m = Matcher::new(&rule).map_err(ApiError::bad_request)?;
-        let feeds = rule.feeds.clone();
+        let feeds = dedup_feeds(rule.feeds.clone());
         let articles = self
             .rss_read(move |c| {
                 let mut out = Vec::new();
@@ -587,6 +629,7 @@ impl Daemon {
             .into_iter()
             .filter(|a| m.take(&rule, &a.title, now(), repacks).is_some())
             .collect();
+        taken.sort_by_key(|a| std::cmp::Reverse(a.date));
         self.match_rules(&mut taken).await?;
         Ok(taken)
     }
@@ -607,7 +650,7 @@ impl Daemon {
             use_regex: req.use_regex,
             episode_filter: req.episode_filter,
             smart_filter: req.smart_filter,
-            feeds: req.feeds,
+            feeds: dedup_feeds(req.feeds),
             ignore_days: 0,
             add_options: req.add_options,
             last_match: None,
@@ -666,7 +709,8 @@ impl Daemon {
                 }
                 let every = f.refresh_interval.unwrap_or(s.rss_refresh_interval);
                 let due = st.wanted.contains(&f.id)
-                    || (s.rss_enabled && f.last_refresh.is_none_or(|l| t >= l + every));
+                    || (s.rss_enabled
+                        && f.last_refresh.is_none_or(|l| t >= l.saturating_add(every)));
                 let h = host(&f.url);
                 let host_free = st.hosts.get(&h).is_none_or(|at| at.elapsed() >= delay);
                 if due && !st.loading.contains(&f.id) && host_free {
@@ -696,7 +740,7 @@ impl Daemon {
             .unwrap_or_else(|| host(&f.url));
         let t = now();
         let fetched = self.fetch_feed(&f).await;
-        let (id, keep) = (f.id, self.settings().rss_max_articles);
+        let (id, url, keep) = (f.id, f.url.clone(), self.settings().rss_max_articles);
         let result = match fetched {
             Ok(None) => {
                 // Not modified.
@@ -704,6 +748,7 @@ impl Daemon {
                     db::save_refresh(
                         tx,
                         id,
+                        &url,
                         t,
                         None,
                         f.etag.as_deref(),
@@ -713,13 +758,13 @@ impl Daemon {
                     )
                 })
                 .await
-                .map(|_| Vec::new())
             }
             Ok(Some((doc, etag, modified))) => {
                 self.rss_write(move |tx| {
                     db::save_refresh(
                         tx,
                         id,
+                        &url,
                         t,
                         doc.title.as_deref(),
                         etag.as_deref(),
@@ -733,12 +778,14 @@ impl Daemon {
             Err(e) => {
                 self.logs
                     .warn(LogTopic::Rss, format!("RSS feed {label}: {e}"));
-                let _ = self.rss_read(move |c| db::save_error(c, id, t, &e)).await;
+                let _ = self
+                    .rss_write(move |tx| db::save_error(tx, id, &url, t, &e))
+                    .await;
                 return;
             }
         };
         match result {
-            Ok(new) => {
+            Ok(Some(new)) => {
                 // A new feed added with `skip_existing`: what it has now
                 // stays out of the rules.
                 let skip = self.rss().skip_rules.remove(&id);
@@ -746,6 +793,7 @@ impl Daemon {
                     self.run_rules(id, Some(new)).await;
                 }
             }
+            Ok(None) => {}
             Err(e) => self
                 .logs
                 .warn(LogTopic::Rss, format!("RSS feed {label}: {e}")),
@@ -779,6 +827,12 @@ impl Daemon {
         }
         if !resp.status().is_success() {
             return Err(format!("HTTP {}", resp.status()));
+        }
+        if resp
+            .content_length()
+            .is_some_and(|n| n > MAX_FEED_BYTES as u64)
+        {
+            return Err("larger than 16 MiB".into());
         }
         let header = |name| {
             resp.headers()
@@ -825,7 +879,7 @@ impl Daemon {
         let repacks = self.settings().rss_download_repacks;
         for a in articles {
             for (rule, m) in rules.iter_mut() {
-                let Some(key) = m.take(rule, &a.title, now(), repacks) else {
+                let Some(keys) = m.take(rule, &a.title, now(), repacks) else {
                     continue;
                 };
                 let Some(source) = a.torrent_url.clone().or(a.link.clone()) else {
@@ -851,8 +905,8 @@ impl Daemon {
                 };
                 if added {
                     rule.last_match = Some(now());
-                    if let Some(k) = key {
-                        rule.matched_episodes.push(k);
+                    if !keys.is_empty() {
+                        rule.matched_episodes.extend(keys);
                         let n = rule.matched_episodes.len();
                         if n > MAX_MATCHED {
                             rule.matched_episodes.drain(..n - MAX_MATCHED);
@@ -860,9 +914,9 @@ impl Daemon {
                     }
                     let (stored, art) = (rule.clone(), a.id.clone());
                     let _ = self
-                        .rss_read(move |c| {
-                            db::put_rule(c, &stored)?;
-                            db::mark_downloaded(c, feed, &art)
+                        .rss_write(move |tx| {
+                            db::put_rule(tx, &stored)?;
+                            db::mark_downloaded(tx, feed, &art)
                         })
                         .await;
                 }

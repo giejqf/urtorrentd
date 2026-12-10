@@ -48,11 +48,28 @@ pub(crate) async fn login(
             st.settings.api_ban_duration,
         )
     };
-    let checker = d.clone();
-    let ok =
+    let ok = if req.username.len() > 256 || req.password.len() > 4096 {
+        false
+    } else {
+        let _permit = d
+            .auth
+            .acquire_login()
+            .await
+            .ok_or_else(|| ApiError::internal("auth gate closed"))?;
+        if let Some(ip) = ip
+            && d.auth.is_banned(ip)
+        {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                ErrorCode::Banned,
+                "this address is banned after too many failed logins",
+            ));
+        }
+        let checker = d.clone();
         tokio::task::spawn_blocking(move || checker.auth.check_login(&req.username, &req.password))
             .await
-            .map_err(|e| ApiError::internal(e.to_string()))?;
+            .map_err(|e| ApiError::internal(e.to_string()))?
+    };
     if !ok {
         if let Some(ip) = ip {
             if d.auth
@@ -223,6 +240,8 @@ pub(crate) async fn set_credentials(
     Json(req): Json<CredentialsRequest>,
 ) -> ApiResult<StatusCode> {
     check_credentials(&req)?;
+    let _g = d.persist_lock.lock().await;
+    let before = d.auth.credentials();
     let hasher = d.clone();
     let creds = tokio::task::spawn_blocking(move || {
         hasher.auth.set_credentials(req.username, &req.password)
@@ -230,7 +249,10 @@ pub(crate) async fn set_credentials(
     .await
     .map_err(|e| ApiError::internal(e.to_string()))??;
     let s = d.store.clone();
-    blocking(move || s.save(store::AUTH, &creds)).await?;
+    if let Err(e) = blocking(move || s.save(store::AUTH, &creds)).await {
+        d.auth.restore_credentials(before);
+        return Err(e.into());
+    }
     d.auth.end_all_sessions();
     d.logs.info(LogTopic::Security, "API credentials changed");
     Ok(no_content())
@@ -241,9 +263,14 @@ pub(crate) async fn set_credentials(
 pub(crate) async fn rotate_api_key(
     State(d): State<Arc<Daemon>>,
 ) -> ApiResult<Json<ApiKeyResponse>> {
+    let _g = d.persist_lock.lock().await;
+    let before = d.auth.credentials();
     let (key, creds) = d.auth.rotate_api_key()?;
     let s = d.store.clone();
-    blocking(move || s.save(store::AUTH, &creds)).await?;
+    if let Err(e) = blocking(move || s.save(store::AUTH, &creds)).await {
+        d.auth.restore_credentials(before);
+        return Err(e.into());
+    }
     d.logs.info(LogTopic::Security, "API key rotated");
     Ok(Json(ApiKeyResponse { api_key: key }))
 }
@@ -251,9 +278,14 @@ pub(crate) async fn rotate_api_key(
 /// Delete the API key.
 #[utoipa::path(delete, path = "/auth/api-key", tag = "auth", responses((status = 204, description = "Deleted.")))]
 pub(crate) async fn delete_api_key(State(d): State<Arc<Daemon>>) -> ApiResult<StatusCode> {
+    let _g = d.persist_lock.lock().await;
+    let before = d.auth.credentials();
     let creds = d.auth.delete_api_key();
     let s = d.store.clone();
-    blocking(move || s.save(store::AUTH, &creds)).await?;
+    if let Err(e) = blocking(move || s.save(store::AUTH, &creds)).await {
+        d.auth.restore_credentials(before);
+        return Err(e.into());
+    }
     d.logs.info(LogTopic::Security, "API key deleted");
     Ok(no_content())
 }

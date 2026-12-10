@@ -18,7 +18,7 @@ mod tick;
 pub(crate) mod view;
 mod watched;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -100,6 +100,8 @@ pub(crate) struct Entry {
     pub baseline: Option<(u64, u64)>,
     /// A storage move is running.
     pub moving: bool,
+    /// A relocation / completion move queued while another move is in flight.
+    pub pending_move: Option<(ops::MoveTo, bool)>,
     /// Tracker URLs, for magnet links; `None` = refresh before use. Changes
     /// only when the list is edited or the metadata arrives.
     pub tracker_urls: Option<Vec<String>>,
@@ -150,19 +152,23 @@ pub(crate) struct TrackerReplyInfo {
 }
 
 impl Entry {
-    fn new(id: TorrentId, record: TorrentRecord) -> Entry {
+    fn new(id: TorrentId, record: TorrentRecord, resume_restored: bool) -> Entry {
         Entry {
             id,
             record,
             dirty: false,
             name: None,
-            baseline: None,
+            // Fresh torrents start from (0, 0) immediately so initial bytes are
+            // never dropped; restored torrents with resume data wait until their
+            // initial check applies carried totals before locking a baseline.
+            baseline: (!resume_restored).then_some((0, 0)),
             moving: false,
+            pending_move: None,
             tracker_urls: None,
             content: None,
             resume_saved: None,
             resume_mark: None,
-            resume_restored: false,
+            resume_restored,
             has_trackers: false,
             last_scrape: None,
             tracker_failures: HashMap::new(),
@@ -253,6 +259,11 @@ pub struct Daemon {
     restart_when_idle: std::sync::atomic::AtomicBool,
     /// When a setting that applies after a restart was last changed.
     restart_changed: Mutex<Option<u64>>,
+    /// Serializes incomplete-file suffix updates across torrents.
+    pub(crate) suffix_lock: tokio::sync::Mutex<()>,
+    /// In-flight background storage moves, awaited on shutdown before flushing
+    /// records so a completed move never leaves a stale path on disk.
+    pub(crate) move_tasks: Mutex<Vec<JoinHandle<()>>>,
     closed: watch::Sender<bool>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -299,7 +310,7 @@ impl Daemon {
             (None, None) => first_start_settings(),
         };
         if settings.save_path.is_empty() {
-            settings.save_path = default_save_path(&cfg.data_dir);
+            settings.save_path = default_save_path(store.root());
         }
         if settings.random_port {
             settings.listen_port = random_port();
@@ -327,13 +338,14 @@ impl Daemon {
             .await?
         };
         let logs = Arc::new(Logs::default());
-        let webhooks = Webhooks::new(hooks, logs.clone()).map_err(StartError::Http)?;
+        let (closed_tx, closed_rx) = watch::channel(false);
+        let webhooks = Webhooks::new(hooks, logs.clone(), closed_rx).map_err(StartError::Http)?;
         let auth = Auth::new(creds);
         let temporary_password = auth.ensure_password()?;
         // Statistics are disposable: a database that cannot be opened turns
         // them off for this run, not the daemon.
         let stats = {
-            let (dir, on) = (cfg.data_dir.clone(), settings.stats_enabled);
+            let (dir, on) = (store.root().to_path_buf(), settings.stats_enabled);
             blocking(move || Stats::open(&dir, on, now()))
                 .await
                 .map_err(|e| e.to_string())
@@ -392,7 +404,9 @@ impl Daemon {
             restart: std::sync::atomic::AtomicBool::new(false),
             restart_when_idle: std::sync::atomic::AtomicBool::new(false),
             restart_changed: Mutex::new(None),
-            closed: watch::channel(false).0,
+            suffix_lock: tokio::sync::Mutex::new(()),
+            move_tasks: Mutex::new(Vec::new()),
+            closed: closed_tx,
             tasks: Mutex::new(Vec::new()),
         });
         daemon.logs.info(
@@ -407,10 +421,13 @@ impl Daemon {
         );
         {
             let s = daemon.settings();
-            for e in daemon
-                .geo
-                .configure(s.geoip_database.as_deref(), s.geoip_asn_database.as_deref())
-            {
+            let geo = daemon.geo.clone();
+            let c = s.geoip_database.clone();
+            let a = s.geoip_asn_database.clone();
+            let errs = blocking(move || Ok(geo.configure(c.as_deref(), a.as_deref())))
+                .await
+                .unwrap_or_default();
+            for e in errs {
                 daemon.logs.warn(LogTopic::Statistics, e);
             }
         }
@@ -428,12 +445,16 @@ impl Daemon {
                 "imported {imported} torrents from a 0.1 data directory (the old files are in imported-0.1/)"
             ));
         }
-        daemon.restore().await;
+        // Start draining engine events before restore() so large sessions do
+        // not overflow the bounded event channel during startup.
         let pump = tokio::spawn(events::run(Arc::downgrade(&daemon), events));
+        if let Ok(mut t) = daemon.tasks.lock() {
+            t.push(pump);
+        }
+        daemon.restore().await;
         let tick = tokio::spawn(tick::run(Arc::downgrade(&daemon)));
         let index = daemon.spawn_file_index();
         if let Ok(mut t) = daemon.tasks.lock() {
-            t.push(pump);
             t.push(tick);
             t.push(index);
         }
@@ -497,10 +518,7 @@ impl Daemon {
             }
             match self.session.add_torrent(add).await {
                 Ok(id) => {
-                    self.insert(hash, id, record);
-                    if has_resume && let Some(e) = self.state().torrents.get_mut(&hash) {
-                        e.resume_restored = true;
-                    }
+                    self.insert(hash, id, record, has_resume);
                     restored += 1;
                 }
                 Err(e) => self.logs.warn(
@@ -519,10 +537,17 @@ impl Daemon {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(crate) fn insert(&self, hash: InfoHash, id: TorrentId, record: TorrentRecord) {
+    pub(crate) fn insert(
+        &self,
+        hash: InfoHash,
+        id: TorrentId,
+        record: TorrentRecord,
+        resume_restored: bool,
+    ) {
         let mut st = self.state();
         st.by_id.insert(id, hash);
-        st.torrents.insert(hash, Entry::new(id, record));
+        st.torrents
+            .insert(hash, Entry::new(id, record, resume_restored));
     }
 
     /// The engine session (for tests and embedding).
@@ -552,9 +577,18 @@ impl Daemon {
 
     /// Change settings: validate, apply what can change live, persist.
     pub async fn update_settings(self: &Arc<Self>, patch: SettingsPatch) -> ApiResult<Settings> {
+        self.update_settings_with(|old| old.patched(patch)).await
+    }
+
+    /// Change settings atomically under `self.ops` (eliminates TOCTOU races
+    /// when deriving a patch from the current settings, such as `ban`).
+    pub(crate) async fn update_settings_with(
+        self: &Arc<Self>,
+        build: impl FnOnce(&Settings) -> Settings,
+    ) -> ApiResult<Settings> {
         let _ops = self.ops.lock().await;
         let old = self.settings();
-        let new = old.patched(patch);
+        let new = build(&old);
         new.validate().map_err(ApiError::bad_request)?;
         for (name, old_path, new_path) in [
             ("geoip_database", &old.geoip_database, &new.geoip_database),
@@ -567,15 +601,13 @@ impl Daemon {
             if let Some(p) = new_path
                 && new_path != old_path
             {
-                geo::check(p).map_err(|e| ApiError::bad_request(format!("{name}: {e}")))?;
+                let p = p.clone();
+                blocking(move || geo::check(&p).map_err(std::io::Error::other))
+                    .await
+                    .map_err(|e| ApiError::bad_request(format!("{name}: {e}")))?;
             }
         }
-        if let Err(e) = settings::apply_live(&self.session, &old, &new).await {
-            // Undo whatever part went through before the failure.
-            let _ = settings::apply_live(&self.session, &new, &old).await;
-            return Err(e.into());
-        }
-        if (
+        let listen_changed = (
             old.listen_port,
             old.listen_v4,
             old.listen_v6,
@@ -585,12 +617,31 @@ impl Daemon {
             new.listen_v4,
             new.listen_v6,
             &new.listen_interface,
-        ) {
-            self.set_listening(crate::interfaces::listen_addresses(&new));
+        );
+        let new_listening = if listen_changed {
+            let s = new.clone();
+            Some(
+                blocking(move || Ok(crate::interfaces::listen_addresses(&s)))
+                    .await
+                    .unwrap_or_else(|_| crate::interfaces::listen_addresses(&new)),
+            )
+        } else {
+            None
+        };
+        if let Err(e) = settings::apply_live(&self.session, &old, &new).await {
+            // Undo whatever part went through before the failure.
+            let _ = settings::apply_live(&self.session, &new, &old).await;
+            return Err(e.into());
         }
         {
             let (s, v) = (self.store.clone(), new.clone());
-            blocking(move || s.save(store::SETTINGS, &v)).await?;
+            if let Err(e) = blocking(move || s.save(store::SETTINGS, &v)).await {
+                let _ = settings::apply_live(&self.session, &new, &old).await;
+                return Err(e.into());
+            }
+        }
+        if let Some(listening) = new_listening {
+            self.set_listening(listening);
         }
         if !new.pending_restart(&old).is_empty() {
             *self
@@ -602,10 +653,13 @@ impl Daemon {
         if (&old.geoip_database, &old.geoip_asn_database)
             != (&new.geoip_database, &new.geoip_asn_database)
         {
-            for e in self.geo.configure(
-                new.geoip_database.as_deref(),
-                new.geoip_asn_database.as_deref(),
-            ) {
+            let geo = self.geo.clone();
+            let c = new.geoip_database.clone();
+            let a = new.geoip_asn_database.clone();
+            let errs = blocking(move || Ok(geo.configure(c.as_deref(), a.as_deref())))
+                .await
+                .unwrap_or_default();
+            for e in errs {
                 self.logs.warn(LogTopic::Statistics, e);
             }
         }
@@ -807,6 +861,16 @@ impl Daemon {
                 t.abort();
             }
         }
+        // Let any in-flight storage moves finish writing their updated paths
+        // before flushing records and shutting down the engine.
+        let moves: Vec<JoinHandle<()>> = self
+            .move_tasks
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        for m in moves {
+            let _ = m.await;
+        }
         self.save_resume(ResumeSave::Changed).await;
         if let Err(e) = self.flush_records().await {
             self.logs
@@ -923,24 +987,38 @@ impl Daemon {
             return;
         }
         let mut items = Vec::with_capacity(due.len());
+        let mut marks = Vec::with_capacity(due.len());
         for (h, id, mark) in due {
             match self.session.resume_data(id).await {
                 Ok(bytes) => {
                     items.push((hex(&h), bytes));
-                    if let Some(e) = self.state().torrents.get_mut(&h) {
+                    marks.push((h, id, mark));
+                }
+                Err(e) => tracing::debug!("resume data of {}: {e}", hex(&h)),
+            }
+        }
+        if items.is_empty() {
+            return;
+        }
+        let s = self.store.clone();
+        match blocking(move || s.save_resume(&items)).await {
+            Ok(()) => {
+                let mut st = self.state();
+                for (h, id, mark) in marks {
+                    if let Some(e) = st.torrents.get_mut(&h)
+                        && e.id == id
+                    {
                         e.resume_saved = Some(now);
                         // The data may hold newer counters than the status
                         // read before it; that only costs one more save.
                         e.resume_mark = Some(mark);
                     }
                 }
-                Err(e) => tracing::debug!("resume data of {}: {e}", hex(&h)),
             }
-        }
-        let s = self.store.clone();
-        if let Err(e) = blocking(move || s.save_resume(&items)).await {
-            self.logs
-                .warn(LogTopic::Daemon, format!("saving resume data: {e}"));
+            Err(e) => {
+                self.logs
+                    .warn(LogTopic::Daemon, format!("saving resume data: {e}"));
+            }
         }
     }
 
@@ -986,13 +1064,14 @@ impl Daemon {
             }
             Hashes::List(list) => {
                 let mut found = Vec::new();
+                let mut seen = HashSet::with_capacity(list.len());
                 let mut missing = Vec::new();
                 for s in list {
                     let h = parse_hash(s).ok_or_else(|| {
                         ApiError::bad_request(format!("{s:?} is not an info-hash"))
                     })?;
                     match st.torrents.get(&h) {
-                        Some(e) if !found.iter().any(|(x, _)| *x == h) => found.push((h, e.id)),
+                        Some(e) if seen.insert(h) => found.push((h, e.id)),
                         Some(_) => {}
                         None => missing.push(s.to_ascii_lowercase()),
                     }

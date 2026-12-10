@@ -649,3 +649,49 @@ async fn the_client_data_store() {
     );
     t.stop().await;
 }
+
+#[tokio::test]
+async fn deleting_feeds_prunes_rules_and_ancestor_folder_move_keeps_subfolders() {
+    let feed: Shared = Arc::default();
+    let addr = serve(feed).await;
+    let t = TestDaemon::start(104, |_| {}).await;
+
+    let (s, f) = t
+        .post(
+            "/api/v1/rss/feeds",
+            json!({"url": format!("http://{addr}/feed.xml"), "folder": "a/b/b"}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{f}");
+    let id = f["id"].as_u64().unwrap();
+    let (s, r) = t
+        .call(
+            Method::PUT,
+            "/api/v1/rss/rules/watched",
+            Some(json!({"must_contain": "show", "feeds": [id, id]})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(r["feeds"], json!([id]), "duplicate feed ids are collapsed");
+
+    // Moving `a/b` up into its ancestor `a` while `a/b/b` exists must keep `a/b`.
+    let (s, v) = t
+        .post(
+            "/api/v1/rss/folders/move",
+            json!({"from": "a/b", "to": "a"}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+    assert_eq!(t.get("/api/v1/rss/folders").await, json!(["a", "a/b"]));
+    let moved = t.get(&format!("/api/v1/rss/feeds/{id}")).await;
+    assert_eq!(moved["feed"]["folder"], "a/b");
+
+    // Deleting the feed prunes its id from every stored rule.
+    let (s, _) = t
+        .call(Method::DELETE, &format!("/api/v1/rss/feeds/{id}"), None)
+        .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let rules = t.get("/api/v1/rss/rules").await;
+    assert_eq!(rules[0]["feeds"], json!([]));
+    t.stop().await;
+}

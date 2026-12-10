@@ -307,7 +307,7 @@ POST /api/v1/torrents/trackers/remove  {"hashes": ["0123...cdef"], "hosts": ["tr
 POST /api/v1/torrents/trackers         {"hashes": ["0123...cdef"], "urls": ["udp://open.example:6969/announce"]}
 ```
 
-Both answer with a `BulkResult`. Removing takes hosts, not URLs, so a
+All three answer with a `BulkResult`. Removing takes hosts, not URLs, so a
 client never needs a private tracker's URL. The daemon never adds trackers to
 private torrents by itself (AGENTS.md rule 2), but a request like this one
 is the user's choice.

@@ -81,7 +81,7 @@ fn check() -> Result<()> {
             .env("RUSTDOCFLAGS", "-D warnings"),
         "cargo doc",
     )?;
-    if Command::new("cargo")
+    if cargo()
         .args(["deny", "--version"])
         .output()
         .is_ok_and(|o| o.status.success())
@@ -128,9 +128,20 @@ fn sdk() -> Result<()> {
     Ok(())
 }
 
-/// `npm ci` in `dir` unless its dependencies are installed.
+/// `npm ci` in `dir` unless its dependencies are installed and up to date
+/// with `package-lock.json`.
 fn npm_ready(dir: &Path) -> Result<()> {
-    if dir.join("node_modules").exists() {
+    let lock = dir.join("package-lock.json");
+    let installed = dir.join("node_modules/.package-lock.json");
+    let fresh = match (std::fs::metadata(&lock), std::fs::metadata(&installed)) {
+        (Ok(l), Ok(i)) => match (l.modified(), i.modified()) {
+            (Ok(lt), Ok(it)) => it >= lt,
+            _ => false,
+        },
+        (Err(_), _) => dir.join("node_modules").exists(),
+        _ => false,
+    };
+    if fresh {
         return Ok(());
     }
     run_in(

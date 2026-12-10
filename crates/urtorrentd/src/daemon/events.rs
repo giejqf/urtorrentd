@@ -104,8 +104,12 @@ impl Daemon {
                 );
             }
             Event::PeerDisconnected { id, info, .. } => {
-                if let (Some(h), Ok(stats)) = (self.hash_of(id), &self.stats) {
-                    stats.peer_closed(now(), h, &PeerSample::of(&info), &|ip| self.geo.lookup(ip));
+                if let Ok(stats) = &self.stats {
+                    let loc = self.geo.lookup(info.addr.ip());
+                    let st = self.state();
+                    if let Some(h) = st.by_id.get(&id).copied() {
+                        stats.peer_closed(now(), h, &PeerSample::of(&info), &|_| loc.clone());
+                    }
                 }
             }
             Event::TrackerReply {
@@ -189,6 +193,7 @@ impl Daemon {
                     }
                 }
                 self.clear_file_index();
+                self.reconcile_after_lag().await;
             }
             _ => {}
         }
@@ -205,14 +210,18 @@ impl Daemon {
             Ok(Some(bytes)) => {
                 let store = self.store.clone();
                 let h = hex(&hash);
-                if let Err(e) = blocking(move || store.save_metainfo(&h, &bytes)).await {
-                    self.logs.warn_on(
-                        LogTopic::Torrents,
-                        &hash,
-                        format!("saving metadata of {}: {e}", hex(&hash)),
-                    );
+                match blocking(move || store.save_metainfo(&h, &bytes)).await {
+                    Ok(()) => {
+                        let _ = self.update_record(hash, |r| r.magnet = None).await;
+                    }
+                    Err(e) => {
+                        self.logs.warn_on(
+                            LogTopic::Torrents,
+                            &hash,
+                            format!("saving metadata of {}: {e}", hex(&hash)),
+                        );
+                    }
                 }
-                let _ = self.update_record(hash, |r| r.magnet = None).await;
             }
             Ok(None) => {}
             Err(e) => self.logs.warn_on(
@@ -301,6 +310,75 @@ impl Daemon {
             ),
             None if s.recheck_on_completion => self.recheck_finished(hash, id).await,
             None => {}
+        }
+    }
+
+    /// Reconcile stateful transitions that may have been missed when
+    /// `Event::Lagged` dropped engine events: unsaved magnet metadata, held
+    /// torrents, completed staged downloads, suffixes and settled previews.
+    async fn reconcile_after_lag(self: &Arc<Self>) {
+        let Ok(statuses) = self.session.statuses().await else {
+            return;
+        };
+        let mut metadata_ids = Vec::new();
+        let mut held_ids = Vec::new();
+        let mut finished_ids = Vec::new();
+        let mut suffix_ids = Vec::new();
+        let mut preview_ready = Vec::new();
+        let mut preview_err = Vec::new();
+        let has_suffix = self.incomplete_suffix().is_some();
+        {
+            let st = self.state();
+            for s in &statuses {
+                if let Some(e) = st.torrents.get(&s.info_hash) {
+                    if s.has_metadata && e.record.magnet.is_some() {
+                        metadata_ids.push(e.id);
+                    } else if s.state == urtorrent::TorrentState::Held {
+                        held_ids.push((s.info_hash, e.id));
+                    }
+                    if s.complete && e.record.download_path.is_some() && !e.moving {
+                        finished_ids.push(e.id);
+                    }
+                    if has_suffix
+                        && s.has_metadata
+                        && !e.moving
+                        && !matches!(
+                            s.state,
+                            urtorrent::TorrentState::Checking
+                                | urtorrent::TorrentState::QueuedForChecking
+                                | urtorrent::TorrentState::Held
+                        )
+                    {
+                        suffix_ids.push((s.info_hash, e.id));
+                    }
+                } else if let Some(p_id) = st.previews.get(&s.info_hash).and_then(|p| p.id_opt())
+                    && p_id == s.id
+                {
+                    if s.has_metadata {
+                        preview_ready.push(p_id);
+                    } else if let Some(err) = &s.error {
+                        preview_err.push((p_id, err.clone()));
+                    }
+                }
+            }
+        }
+        for id in metadata_ids {
+            self.on_metadata(id).await;
+        }
+        for (hash, id) in held_ids {
+            self.finish_hold(hash, id).await;
+        }
+        for id in finished_ids {
+            self.on_finished(id).await;
+        }
+        for (hash, id) in suffix_ids {
+            self.apply_suffix(hash, id).await;
+        }
+        for id in preview_ready {
+            self.preview_metadata(id).await;
+        }
+        for (id, err) in preview_err {
+            self.preview_failed(id, &err).await;
         }
     }
 }

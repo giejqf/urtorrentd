@@ -391,11 +391,22 @@ impl TestDaemon {
             .unwrap()
             .to_bytes()
             .to_vec();
-        if path != "/api/v1/openapi.json"
-            && path.starts_with("/api/v1/")
-            && operation_exists(&method, &path)
-        {
-            validate_response(&method, &path, status, &body, &headers);
+        if path != "/api/v1/openapi.json" && path.starts_with("/api/v1/") {
+            if operation_exists(&method, &path) {
+                validate_response(&method, &path, status, &body, &headers);
+            } else {
+                assert!(
+                    method == Method::OPTIONS
+                        || matches!(
+                            status,
+                            StatusCode::NOT_FOUND
+                                | StatusCode::METHOD_NOT_ALLOWED
+                                | StatusCode::UNAUTHORIZED
+                                | StatusCode::FORBIDDEN
+                        ),
+                    "undocumented endpoint {method} {path} returned {status}"
+                );
+            }
         }
         (status, headers, body)
     }

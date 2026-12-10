@@ -3552,6 +3552,16 @@
               }
             }
           },
+          "502": {
+            "description": "Downloading the URL failed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
           "503": {
             "description": "Shutting down, or statistics unavailable.",
             "content": {

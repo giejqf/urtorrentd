@@ -11,9 +11,11 @@
 //! 5 is about the engine's files).
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use super::Daemon;
 use super::add::{MAX_TORRENT_FILE, Parsed, parse_magnet, parse_metainfo};
@@ -34,8 +36,8 @@ const MAX_MAGNET_FILE: u64 = 64 * 1024;
 /// Pickups remembered (`GET /watch-folders`).
 const KEEP_PICKUPS: usize = 100;
 
-/// A file as it was when handled: path, size, modification time.
-type FileKey = (PathBuf, u64, Option<SystemTime>);
+/// A file as it was when observed: path, size, modification time, inode.
+type FileKey = (PathBuf, u64, Option<SystemTime>, u64);
 
 /// What the scans remember.
 #[derive(Debug, Default)]
@@ -43,6 +45,9 @@ pub(crate) struct WatchState {
     /// Files handled whose rename or deletion failed: not taken again until
     /// they change.
     stuck: HashSet<FileKey>,
+    /// When each candidate file was first observed unchanged (fallback for
+    /// files whose `mtime` is in the future).
+    first_seen: HashMap<FileKey, Instant>,
     /// The last error reading each folder.
     errors: HashMap<String, String>,
     /// When each folder was last read, unix seconds.
@@ -66,13 +71,11 @@ fn kind_of(p: &Path) -> Option<Kind> {
     }
 }
 
-/// A file ready to take.
+/// A file ready to take (bytes are read one file at a time, not all at once).
 struct Found {
     folder: usize,
     key: FileKey,
     kind: Kind,
-    /// `None`: larger than a file of its kind can be.
-    bytes: Option<Vec<u8>>,
 }
 
 /// What one pass over the folders found (blocking).
@@ -80,21 +83,51 @@ struct Scan {
     found: Vec<Found>,
     /// Every candidate file seen, settled or not.
     seen: HashSet<FileKey>,
+    /// Folders read without a top-level error.
+    ok_folders: Vec<PathBuf>,
     /// Folders that could not be read: (path, error).
     errors: Vec<(String, String)>,
 }
 
-fn scan(folders: &[WatchFolder], stuck: &HashSet<FileKey>, now: SystemTime) -> Scan {
+fn file_key(path: &Path) -> std::io::Result<Option<FileKey>> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    Ok(Some((
+        path.to_path_buf(),
+        meta.len(),
+        meta.modified().ok(),
+        meta.ino(),
+    )))
+}
+
+fn scan(
+    folders: &[WatchFolder],
+    stuck: &HashSet<FileKey>,
+    first_seen: &HashMap<FileKey, Instant>,
+    now: SystemTime,
+    now_mono: Instant,
+) -> Scan {
     let mut s = Scan {
         found: Vec::new(),
         seen: HashSet::new(),
+        ok_folders: Vec::new(),
         errors: Vec::new(),
     };
+    let mut visited_paths: HashSet<PathBuf> = HashSet::new();
     for (i, f) in folders.iter().enumerate() {
-        let mut dirs = vec![(PathBuf::from(&f.path), 0usize)];
+        let root = PathBuf::from(&f.path);
+        let mut dirs = vec![(root.clone(), 0usize)];
+        let mut root_ok = false;
         while let Some((dir, depth)) = dirs.pop() {
             let entries = match std::fs::read_dir(&dir) {
-                Ok(e) => e,
+                Ok(e) => {
+                    if depth == 0 {
+                        root_ok = true;
+                    }
+                    e
+                }
                 Err(e) => {
                     if depth == 0 {
                         s.errors.push((f.path.clone(), e.to_string()));
@@ -106,8 +139,8 @@ fn scan(folders: &[WatchFolder], stuck: &HashSet<FileKey>, now: SystemTime) -> S
                 if entry.file_name().to_string_lossy().starts_with('.') {
                     continue;
                 }
-                // The entry's own type: a symbolic link to a folder is not
-                // followed.
+                // The entry's own type: symbolic links (to folders or files)
+                // are not followed.
                 let Ok(ft) = entry.file_type() else {
                     continue;
                 };
@@ -118,46 +151,63 @@ fn scan(folders: &[WatchFolder], stuck: &HashSet<FileKey>, now: SystemTime) -> S
                     }
                     continue;
                 }
+                if !ft.is_file() {
+                    continue;
+                }
                 let Some(kind) = kind_of(&path) else {
                     continue;
                 };
-                let Ok(meta) = std::fs::metadata(&path) else {
-                    continue;
-                };
-                if !meta.is_file() {
+                if !visited_paths.insert(path.clone()) {
                     continue;
                 }
-                let key = (path, meta.len(), meta.modified().ok());
+                let Ok(Some(key)) = file_key(&path) else {
+                    continue;
+                };
                 s.seen.insert(key.clone());
                 let settled = key
                     .2
                     .and_then(|m| now.duration_since(m).ok())
-                    .is_some_and(|age| age >= SETTLE);
+                    .is_some_and(|age| age >= SETTLE)
+                    || first_seen.get(&key).is_some_and(|seen_at| {
+                        now_mono.saturating_duration_since(*seen_at) >= SETTLE
+                    });
                 if !settled || stuck.contains(&key) || s.found.len() >= PER_SCAN {
                     continue;
                 }
-                let limit = match kind {
-                    Kind::Torrent => MAX_TORRENT_FILE as u64,
-                    Kind::Magnet => MAX_MAGNET_FILE,
-                };
-                let bytes = if meta.len() > limit {
-                    None
-                } else {
-                    match std::fs::read(&key.0) {
-                        Ok(b) => Some(b),
-                        Err(_) => continue,
-                    }
-                };
                 s.found.push(Found {
                     folder: i,
                     key,
                     kind,
-                    bytes,
                 });
             }
         }
+        if root_ok {
+            s.ok_folders.push(root);
+        }
     }
     s
+}
+
+/// Read a single settled file bounded by `limit`, returning `Ok(None)` if it
+/// changed or disappeared since the scan, or `Ok(Some(None))` if too large.
+fn read_checked(key: &FileKey, limit: u64) -> std::io::Result<Option<Option<Vec<u8>>>> {
+    if file_key(&key.0)? != Some(key.clone()) {
+        return Ok(None);
+    }
+    let f = std::fs::File::open(&key.0)?;
+    let meta = f.metadata()?;
+    if !meta.is_file() || meta.ino() != key.3 {
+        return Ok(None);
+    }
+    if meta.len() > limit {
+        return Ok(Some(None));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    f.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Ok(Some(None));
+    }
+    Ok(Some(Some(bytes)))
 }
 
 fn parse(kind: Kind, bytes: Option<Vec<u8>>) -> ApiResult<Parsed> {
@@ -190,14 +240,32 @@ impl Daemon {
         if folders.is_empty() {
             return;
         }
-        let stuck = self.watch_state().stuck.clone();
+        let (stuck, first_seen) = {
+            let st = self.watch_state();
+            (st.stuck.clone(), st.first_seen.clone())
+        };
         let list = folders.clone();
-        let Ok(found) = blocking(move || Ok(scan(&list, &stuck, SystemTime::now()))).await else {
+        let now_mono = Instant::now();
+        let Ok(found) = blocking(move || {
+            Ok(scan(
+                &list,
+                &stuck,
+                &first_seen,
+                SystemTime::now(),
+                now_mono,
+            ))
+        })
+        .await
+        else {
             return;
         };
         let read_at = now();
         {
             let mut st = self.watch_state();
+            for k in &found.seen {
+                st.first_seen.entry(k.clone()).or_insert(now_mono);
+            }
+            st.first_seen.retain(|k, _| found.seen.contains(k));
             for f in &folders {
                 if !found.errors.iter().any(|(p, _)| p == &f.path) {
                     st.scanned.insert(f.path.clone(), read_at);
@@ -211,7 +279,16 @@ impl Daemon {
             let folder = &folders[f.folder];
             let path = f.key.0.clone();
             let shown = path.display().to_string();
-            let parsed = parse(f.kind, f.bytes);
+            let limit = match f.kind {
+                Kind::Torrent => MAX_TORRENT_FILE as u64,
+                Kind::Magnet => MAX_MAGNET_FILE,
+            };
+            let key_for_read = f.key.clone();
+            let bytes = match blocking(move || read_checked(&key_for_read, limit)).await {
+                Ok(Some(b)) => b,
+                Ok(None) | Err(_) => continue,
+            };
+            let parsed = parse(f.kind, bytes);
             let hash = parsed.as_ref().ok().map(|p| hex(&p.hash));
             let result = match parsed {
                 Ok(p) => self.add_one(p, &folder.options).await,
@@ -252,10 +329,18 @@ impl Daemon {
                     Some(with_suffix(&path, ".rejected"))
                 }
             };
+            let expected = f.key.clone();
             let from = path.clone();
-            let done = blocking(move || match target {
-                Some(to) => std::fs::rename(&from, to),
-                None => std::fs::remove_file(&from),
+            let done = blocking(move || {
+                // Re-check before renaming/deleting so a file replaced while
+                // we were adding it is never clobbered.
+                if file_key(&from)? != Some(expected) {
+                    return Ok(());
+                }
+                match target {
+                    Some(to) => std::fs::rename(&from, to),
+                    None => std::fs::remove_file(&from),
+                }
             })
             .await;
             let mut st = self.watch_state();
@@ -275,8 +360,12 @@ impl Daemon {
                 st.recent.pop_front();
             }
         }
-        // Forget stuck files that are gone or changed.
-        self.watch_state().stuck.retain(|k| found.seen.contains(k));
+        // Forget stuck files that are gone or changed, but only for folders
+        // that were read without error so a transient mount failure does not
+        // re-process stuck files when it recovers.
+        self.watch_state().stuck.retain(|k| {
+            found.seen.contains(k) || !found.ok_folders.iter().any(|dir| k.0.starts_with(dir))
+        });
     }
 
     /// Each watch folder's standing, and what their files became
@@ -344,6 +433,13 @@ mod tests {
             std::fs::write(root.join(p), b"x").unwrap();
         }
         std::os::unix::fs::symlink(root.join("sub"), root.join("link")).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("leak.torrent"), b"x").unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("leak.torrent"),
+            root.join("file-link.torrent"),
+        )
+        .unwrap();
         let folder = |recursive| WatchFolder {
             path: root.to_string_lossy().into_owned(),
             recursive,
@@ -367,12 +463,20 @@ mod tests {
             n
         };
         let later = SystemTime::now() + Duration::from_secs(10);
+        let mono = Instant::now();
+        let empty = HashMap::new();
         assert_eq!(
-            names(&scan(&[folder(false)], &HashSet::new(), later)),
+            names(&scan(
+                &[folder(false)],
+                &HashSet::new(),
+                &empty,
+                later,
+                mono
+            )),
             ["a.torrent", "b.MAGNET"]
         );
         assert_eq!(
-            names(&scan(&[folder(true)], &HashSet::new(), later)),
+            names(&scan(&[folder(true)], &HashSet::new(), &empty, later, mono)),
             [
                 "a.torrent",
                 "b.MAGNET",
@@ -381,7 +485,13 @@ mod tests {
             ]
         );
         // Not settled yet.
-        let s = scan(&[folder(false)], &HashSet::new(), SystemTime::now());
+        let s = scan(
+            &[folder(false)],
+            &HashSet::new(),
+            &empty,
+            SystemTime::now(),
+            mono,
+        );
         assert!(s.found.is_empty());
         assert_eq!(s.seen.len(), 2);
         // A missing folder is an error, not a panic.
@@ -389,7 +499,12 @@ mod tests {
             path: root.join("nope").to_string_lossy().into_owned(),
             ..folder(false)
         };
-        assert_eq!(scan(&[gone], &HashSet::new(), later).errors.len(), 1);
+        assert_eq!(
+            scan(&[gone], &HashSet::new(), &empty, later, mono)
+                .errors
+                .len(),
+            1
+        );
     }
 
     #[test]

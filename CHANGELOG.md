@@ -9,6 +9,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Web UI notifications:
+  - Updated `solid-sonner` from `0.3.2` to `0.3.3` (fixes the `0.3.2` bundler bug
+    where toast height measurement was dead-code eliminated so hovering collapsed
+    toasts to 0px height and drag-to-dismiss broke).
+  - Toast popups now portal outside `#root`, follow the active light/dark theme,
+    show a close button, clear the phone bottom bar, use unlayered theme-token CSS
+    that beats `solid-sonner`'s injected stylesheet, and never dismiss open
+    Kobalte dialogs/popovers/sheets when clicked.
+  - Browser desktop notifications reflect live `Notification.permission`, guard
+    `new Notification(...)` against mobile `TypeError`, focus and open the
+    finished torrent on click, distinguish cancelled vs denied permission prompts,
+    and still notify for downloads that completed across a reconnect full snapshot.
+- Web UI rough edges:
+  - Restored visible `:focus-visible` keyboard focus rings, fixed sheet header
+    close-button overlap, guarded `article-panel` links against non-http(s) URLs,
+    redacted URLs in overview tracker errors and add-dialog URL names, preserved
+    dirty settings drafts across background invalidations, stabilized keyed lists
+    in Webhooks and Trackers so inline editors survive polling, guarded keyboard
+    shortcuts against `Alt` and empty selections, guarded `NewKeyDialog` copy
+    state and cookie-jar error state, and fixed timeline, stats, RSS and drag-drop
+    edge cases.
 - Web UI: on Settings › Speed, a limit being typed is no longer lost when
   the live text beside it changes (the rates, the alternative limits
   switching): those rows were rebuilt, inputs included. The cause of an
@@ -19,10 +40,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   so every byte count reads back as itself.
 - A stopped torrent no longer shows the rate it had when it stopped, an ETA
   from it, or counts as active: urtorrent 0.14.3 zeroes a stopped torrent's
-  rates (`urtorrent = "0.14.3"`).
+  rates.
+- Security and HTTP guard hardening: rightmost parsing for `X-Forwarded-Host`
+  and `X-Forwarded-Proto`, fail-closed local-auth bypass on invalid rightmost
+  `X-Forwarded-For`, strict IPv6 host/origin parsing, non-UTF-8 `Host`/`Origin`
+  rejection, CORS preflight gate checks, bounded login concurrency and failure/
+  session tables, saturating ban durations, and 16 KiB body limit on public auth
+  routes.
+- Daemon lifecycle, persistence and subsystem fixes: held magnets now respect
+  queue mode (`forced`) and `stopped`, event pump starts before restore with lag
+  reconciliation, restored checking torrents wait for baselines before recording
+  stats, move tasks queue and finish cleanly on shutdown, GeoIP reloads run off
+  locks and stage DB-IP Lite pairs atomically, webhooks bound concurrency and
+  abort retries on delete/disable/shutdown, statistics persist idle metadata
+  changes and use monotonic peer connection identity, RSS guards against
+  feed-delete/URL-change races, prunes deleted feeds from rules, fixes ancestor
+  folder moves, bounds XML nesting and matches underscore-separated episodes, and
+  watch folders skip file symlinks and verify file identity before rename/delete.
 
 ### Changed
 
+- Updated upstream library to `urtorrent = "0.14.4"` (session-local monotonic
+  `SessionStats` across removals, `rename_file` absolute-path guard, private
+  magnet DHT cancellation, clean UDP socket shutdown) and aligned direct
+  dependencies (`argon2 0.6`, `sha2 0.11`, `hmac 0.13`, `base64 0.23`,
+  `getrandom 0.4`, `flate2 1.1.10`) to eliminate duplicate crypto/compression
+  crates.
 - Documentation: a short README with badges (made by badge-maker from the
   repository, `cargo xtask badges`), and new pages for installing and running
   ([docs/install.md](docs/install.md)) and for development

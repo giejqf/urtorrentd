@@ -29,8 +29,12 @@ const DEFAULT_SPAN: u64 = 86_400;
 
 /// `from` and `to` with their defaults.
 fn range(from: Option<u64>, to: Option<u64>, now: u64, span: Option<u64>) -> ApiResult<(u64, u64)> {
+    const MAX_TS: u64 = i64::MAX as u64;
     let to = to.unwrap_or(now);
     let from = from.unwrap_or_else(|| span.map_or(0, |s| to.saturating_sub(s)));
+    if from > MAX_TS || to > MAX_TS {
+        return Err(ApiError::bad_request("timestamp out of range"));
+    }
     if from > to {
         return Err(ApiError::bad_request("`from` is after `to`"));
     }
@@ -128,7 +132,8 @@ fn check_limit(limit: Option<u32>, default: u32, max: u32) -> ApiResult<u32> {
 /// A series of `limit` keys over the range must stay within 10 × the
 /// bucket cap.
 fn check_series(series: bool, from: u64, to: u64, step: StatsStep, limit: u32) -> ApiResult<()> {
-    if series && ((to - from) / step.secs() + 1) * u64::from(limit) > 10 * MAX_POINTS {
+    if series && ((to - from) / step.secs() + 1).saturating_mul(u64::from(limit)) > 10 * MAX_POINTS
+    {
         return Err(ApiError::bad_request(format!(
             "a series of more than {} points; use a larger step, a shorter range or a lower limit",
             10 * MAX_POINTS

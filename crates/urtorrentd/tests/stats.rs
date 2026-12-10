@@ -158,10 +158,21 @@ async fn a_transfer_is_recorded_and_adds_up() {
     let k = kinds(&tl);
     assert!(k.contains(&"added".to_string()), "{tl}");
     assert!(k.contains(&"finished".to_string()), "{tl}");
+    let down_session_before = leecher.get("/api/v1/transfer").await["downloaded_session"]
+        .as_u64()
+        .unwrap();
     let (s, _) = leecher
         .post("/api/v1/torrents/delete", json!({"hashes": [hash.clone()]}))
         .await;
     assert_eq!(s, StatusCode::OK);
+    // urtorrent 0.14.4: session transfer totals stay monotonic across removals.
+    let down_session_after = leecher.get("/api/v1/transfer").await["downloaded_session"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        down_session_after >= down_session_before && down_session_after >= down,
+        "session downloaded counter dropped on removal: before={down_session_before} after={down_session_after}"
+    );
     let tl = leecher.get("/api/v1/stats/timeline").await;
     assert_eq!(kinds(&tl)[0], "removed", "{tl}");
     let gone = leecher.get(&format!("{traffic}?step=minute")).await;
@@ -184,6 +195,7 @@ async fn a_transfer_is_recorded_and_adds_up() {
     for bad in [
         format!("{traffic}?step=minute&from=0"),
         format!("{traffic}?from=10&to=5"),
+        format!("/api/v1/stats/transfer?from={}", u64::MAX),
         "/api/v1/stats/torrents/xyz/traffic".to_string(),
         "/api/v1/stats/top?limit=0".to_string(),
         "/api/v1/stats/timeline?limit=20000".to_string(),

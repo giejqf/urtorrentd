@@ -18,7 +18,7 @@ use crate::settings::{Settings, SettingsPatch, ShareLimitAction};
 use crate::stats::peers::{PEER_SAMPLE_EVERY, PeerSample};
 use crate::stats::{Flush, Sample};
 use crate::store::{RatioLimit, ShareLimits, TimeLimit};
-use crate::util::{hex, now};
+use crate::util::{blocking, hex, now};
 
 const TICK: Duration = Duration::from_secs(2);
 /// Totals are saved every this many ticks (and at shutdown).
@@ -38,8 +38,11 @@ pub(crate) async fn run(daemon: Weak<Daemon>) {
         if d.is_closed() {
             return;
         }
-        for msg in d.geo.refresh() {
-            d.logs.info(LogTopic::Statistics, msg);
+        let geo = d.geo.clone();
+        if let Ok(msgs) = blocking(move || Ok(geo.refresh())).await {
+            for msg in msgs {
+                d.logs.info(LogTopic::Statistics, msg);
+            }
         }
         if n.is_multiple_of(PEER_SAMPLE_EVERY / TICK.as_secs()) {
             // Before the snapshot: peer traffic never runs ahead of the
@@ -281,7 +284,10 @@ impl Daemon {
                 busy |= e.moving
                     || matches!(s.state, L::Checking | L::QueuedForChecking)
                     || (s.state == L::Downloading && s.download_rate > 0);
-                if e.baseline.is_none() {
+                let settling = e.resume_restored
+                    && e.baseline.is_none()
+                    && matches!(s.state, L::Checking | L::QueuedForChecking | L::Held);
+                if e.baseline.is_none() && !settling {
                     e.baseline = Some((s.downloaded, s.uploaded));
                     if e.resume_restored {
                         e.resume_mark.get_or_insert(super::ResumeMark::of(s));
@@ -319,6 +325,13 @@ impl Daemon {
                     .iter()
                     .filter_map(|s| {
                         let e = st.torrents.get(&s.info_hash)?;
+                        // A restored torrent waiting for its initial check has
+                        // not yet applied carried resume counters: wait until
+                        // its baseline is locked so historical bytes are never
+                        // observed as new traffic.
+                        if e.resume_restored && e.baseline.is_none() {
+                            return None;
+                        }
                         Some(Sample {
                             hash: s.info_hash,
                             status: s,

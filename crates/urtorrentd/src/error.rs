@@ -162,7 +162,7 @@ impl From<urtorrent::Error> for ApiError {
             E::Busy(_) => (StatusCode::CONFLICT, ErrorCode::Busy),
             E::Shutdown => (StatusCode::SERVICE_UNAVAILABLE, ErrorCode::ShuttingDown),
             E::Io(_) => (StatusCode::INTERNAL_SERVER_ERROR, ErrorCode::Io),
-            E::Unavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, ErrorCode::Internal),
+            E::Unavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, ErrorCode::Unavailable),
         };
         ApiError::new(status, code, e.to_string())
     }

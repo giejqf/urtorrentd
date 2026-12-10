@@ -1,6 +1,6 @@
 # What the daemon needs from urtorrent
 
-Things the daemon wants from the library (the `urtorrent` facade, 0.14.3)
+Things the daemon wants from the library (the `urtorrent` facade, 0.14.4)
 that it does not offer or does not do right, with what the daemon does in
 the meantime (AGENTS.md rule 5: record, raise upstream, do not hack around).
 
@@ -14,6 +14,12 @@ Nothing blocks a planned feature now.
 
 ## Resolved upstream
 
+- 0.14.4: `SessionStats` uploaded / downloaded counters are session-local
+  and monotonic (a removed torrent no longer subtracts its bytes, and
+  restored resume totals are not counted as session traffic). `rename_file`
+  refuses absolute paths; `shutdown()` closes the listen port's UDP sockets
+  and waits for concurrent callers; private magnets cancel DHT lookups on
+  metadata arrival; review fixes for accounting, lifecycles, leaks and races.
 - 0.14.3: a stopped torrent's `download_rate` / `upload_rate` are 0 (they
   kept the last second's moving average, so a torrent stopped mid-download
   showed a rate, an ETA from it, and counted as active). A torrent restored

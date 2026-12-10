@@ -68,21 +68,24 @@ pub(crate) async fn cors(State(d): State<Arc<Daemon>>, req: Request, next: Next)
             .headers()
             .contains_key(header::ACCESS_CONTROL_REQUEST_METHOD);
     let mut response = if preflight {
-        match origin.clone() {
-            Some(_) => {
-                let mut r = StatusCode::NO_CONTENT.into_response();
-                let h = r.headers_mut();
-                h.insert(header::ACCESS_CONTROL_ALLOW_METHODS, METHODS);
-                h.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, HEADERS);
-                h.insert(header::ACCESS_CONTROL_MAX_AGE, MAX_AGE);
-                r
-            }
-            None => ApiError::new(
-                StatusCode::FORBIDDEN,
-                ErrorCode::CrossOrigin,
-                "this origin is not in api_cors_origins",
-            )
-            .into_response(),
+        match super::guard::check_gate(&d, &req) {
+            Err(err) => err.into_response(),
+            Ok(_) => match origin.clone() {
+                Some(_) => {
+                    let mut r = StatusCode::NO_CONTENT.into_response();
+                    let h = r.headers_mut();
+                    h.insert(header::ACCESS_CONTROL_ALLOW_METHODS, METHODS);
+                    h.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, HEADERS);
+                    h.insert(header::ACCESS_CONTROL_MAX_AGE, MAX_AGE);
+                    r
+                }
+                None => ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    ErrorCode::CrossOrigin,
+                    "this origin is not in api_cors_origins",
+                )
+                .into_response(),
+            },
         }
     } else {
         next.run(req).await

@@ -297,6 +297,8 @@ impl Daemon {
 
     /// Move the content in the background; `managed` keeps automatic
     /// management on (a relocation), otherwise a manual move turns it off.
+    /// If a move is already running for this torrent, queues the latest move
+    /// to run once the current one finishes.
     pub(crate) fn spawn_move(
         self: &Arc<Self>,
         hash: InfoHash,
@@ -304,58 +306,90 @@ impl Daemon {
         to: MoveTo,
         recheck: bool,
     ) {
-        let path = match &to {
-            MoveTo::Save { path, .. } | MoveTo::Download { path } => path.clone(),
-        };
         {
             let mut st = self.state();
             match st.torrents.get_mut(&hash) {
                 Some(e) if !e.moving => e.moving = true,
-                _ => return,
+                Some(e) => {
+                    let prev_recheck = e.pending_move.as_ref().is_some_and(|(_, r)| *r);
+                    e.pending_move = Some((to, recheck || prev_recheck));
+                    return;
+                }
+                None => return,
             }
         }
         let d = self.clone();
-        tokio::spawn(async move {
-            let r = d.session.move_storage(id, PathBuf::from(&path)).await;
-            if let Some(e) = d.state().torrents.get_mut(&hash) {
-                e.moving = false;
-                e.content = None;
-            }
-            match r {
-                Ok(()) => {
-                    let _ = d
-                        .update_record(hash, |rec| match &to {
-                            MoveTo::Save { path, managed } => {
-                                rec.save_path = path.clone();
-                                rec.download_path = None;
-                                if !managed {
+        let handle = tokio::spawn(async move {
+            let mut current = Some((to, recheck));
+            while let Some((to, recheck)) = current {
+                let path = match &to {
+                    MoveTo::Save { path, .. } | MoveTo::Download { path } => path.clone(),
+                };
+                let r = d.session.move_storage(id, PathBuf::from(&path)).await;
+                if let Some(e) = d.state().torrents.get_mut(&hash) {
+                    e.content = None;
+                }
+                match r {
+                    Ok(()) => {
+                        let _ = d
+                            .update_record(hash, |rec| match &to {
+                                MoveTo::Save { path, managed } => {
+                                    rec.save_path = path.clone();
+                                    rec.download_path = None;
+                                    if !managed {
+                                        rec.auto_management = false;
+                                    }
+                                }
+                                MoveTo::Download { path } => {
+                                    rec.download_path = Some(path.clone());
                                     rec.auto_management = false;
                                 }
-                            }
-                            MoveTo::Download { path } => {
-                                rec.download_path = Some(path.clone());
-                                rec.auto_management = false;
-                            }
-                        })
-                        .await;
-                    d.logs.info_on(
+                            })
+                            .await;
+                        d.logs.info_on(
+                            LogTopic::Torrents,
+                            &hash,
+                            format!("moved {} to {path}", hex(&hash)),
+                        );
+                        d.lifecycle(hash, TimelineKind::Moved, Some(path.clone()))
+                            .await;
+                    }
+                    Err(ref e) => d.logs.warn_on(
                         LogTopic::Torrents,
                         &hash,
-                        format!("moved {} to {path}", hex(&hash)),
-                    );
-                    d.lifecycle(hash, TimelineKind::Moved, Some(path.clone()))
-                        .await;
-                    if recheck {
-                        d.recheck_finished(hash, id).await;
-                    }
+                        format!("moving {} to {path} failed: {e}", hex(&hash)),
+                    ),
                 }
-                Err(e) => d.logs.warn_on(
-                    LogTopic::Torrents,
-                    &hash,
-                    format!("moving {} to {path} failed: {e}", hex(&hash)),
-                ),
+                let next = {
+                    let mut st = d.state();
+                    match st.torrents.get_mut(&hash) {
+                        Some(e) => match e.pending_move.take() {
+                            Some(queued) => Some(queued),
+                            None => {
+                                e.moving = false;
+                                None
+                            }
+                        },
+                        None => None,
+                    }
+                };
+                if next.is_none() {
+                    if r.is_ok() {
+                        // Files that finished while moving skipped suffix removal.
+                        d.apply_suffix(hash, id).await;
+                        if recheck {
+                            d.recheck_finished(hash, id).await;
+                        }
+                    }
+                    break;
+                }
+                current = next;
             }
         });
+        if let Ok(mut tasks) = self.move_tasks.lock() {
+            tasks.retain(|h| !h.is_finished());
+            tasks.push(handle);
+        }
     }
 
     /// `recheck_on_completion`: recheck a finished torrent.
@@ -385,14 +419,22 @@ impl Daemon {
         id: TorrentId,
         path: String,
     ) -> ApiResult<()> {
-        let staged = {
+        let path = crate::util::normalize_abs_path(&path, "path").map_err(ApiError::bad_request)?;
+        let (staged, moving) = {
             let st = self.state();
             let e = st
                 .torrents
                 .get(&hash)
                 .ok_or_else(|| ApiError::torrent_not_found(&hex(&hash)))?;
-            e.record.download_path.is_some()
+            (e.record.download_path.is_some(), e.moving)
         };
+        if moving {
+            return Err(ApiError::new(
+                axum::http::StatusCode::CONFLICT,
+                crate::error::ErrorCode::Busy,
+                "the torrent is moving",
+            ));
+        }
         if staged && !self.session.status(id).await?.complete {
             return self
                 .update_record(hash, |r| {
@@ -423,6 +465,9 @@ impl Daemon {
         id: TorrentId,
         path: Option<String>,
     ) -> ApiResult<()> {
+        let path = path
+            .map(|p| crate::util::normalize_abs_path(&p, "path").map_err(ApiError::bad_request))
+            .transpose()?;
         let s = self.session.status(id).await?;
         let (save_path, moving) = {
             let st = self.state();
@@ -534,15 +579,14 @@ impl Daemon {
 
     /// Ban addresses session-wide (kept in the settings).
     pub(crate) async fn ban(self: &Arc<Self>, ips: Vec<IpAddr>) -> ApiResult<()> {
-        let mut list = self.settings().banned_ips;
-        for ip in ips {
-            if !list.contains(&ip) {
-                list.push(ip);
+        self.update_settings_with(|old| {
+            let mut next = old.clone();
+            for ip in &ips {
+                if !next.banned_ips.contains(ip) {
+                    next.banned_ips.push(*ip);
+                }
             }
-        }
-        self.update_settings(crate::settings::SettingsPatch {
-            banned_ips: Some(list),
-            ..Default::default()
+            next
         })
         .await
         .map(|_| ())
@@ -793,16 +837,28 @@ impl Daemon {
         }
         let existing = self.session.trackers(id).await?;
         let next = existing.iter().map(|t| t.tier + 1).max().unwrap_or(0);
+        let mut changed = false;
+        let mut res = Ok(());
         for (i, u) in urls.iter().enumerate() {
             if existing.iter().any(|t| t.url == *u) {
                 continue;
             }
-            self.session
+            match self
+                .session
                 .add_tracker(id, u.clone(), tier.unwrap_or(next + i))
-                .await?;
+                .await
+            {
+                Ok(()) => changed = true,
+                Err(e) => {
+                    res = Err(e.into());
+                    break;
+                }
+            }
         }
-        self.invalidate_trackers(hash);
-        Ok(())
+        if changed {
+            self.invalidate_trackers(hash);
+        }
+        res
     }
 
     /// Remove trackers.
@@ -818,11 +874,21 @@ impl Daemon {
                 return Err(ApiError::not_found(format!("no tracker {u:?}")));
             }
         }
+        let mut changed = false;
+        let mut res = Ok(());
         for u in urls {
-            self.session.remove_tracker(id, u.clone()).await?;
+            match self.session.remove_tracker(id, u.clone()).await {
+                Ok(()) => changed = true,
+                Err(e) => {
+                    res = Err(e.into());
+                    break;
+                }
+            }
         }
-        self.invalidate_trackers(hash);
-        Ok(())
+        if changed {
+            self.invalidate_trackers(hash);
+        }
+        res
     }
 
     /// Remove every tracker on these hosts (lowercase); a torrent with none
@@ -834,13 +900,23 @@ impl Daemon {
         hosts: &[String],
     ) -> ApiResult<()> {
         let existing = self.session.trackers(id).await?;
+        let mut changed = false;
+        let mut res = Ok(());
         for t in existing {
             if crate::stats::db::tracker_host(&t.url).is_some_and(|h| hosts.contains(&h)) {
-                self.session.remove_tracker(id, t.url).await?;
+                match self.session.remove_tracker(id, t.url).await {
+                    Ok(()) => changed = true,
+                    Err(e) => {
+                        res = Err(e.into());
+                        break;
+                    }
+                }
             }
         }
-        self.invalidate_trackers(hash);
-        Ok(())
+        if changed {
+            self.invalidate_trackers(hash);
+        }
+        res
     }
 
     /// Reannounce to these trackers alone, as soon as each one's minimum
@@ -898,9 +974,15 @@ impl Daemon {
             return Err(ApiError::conflict(format!("tracker {new_url:?} exists")));
         }
         self.session.remove_tracker(id, url.to_string()).await?;
-        self.session
+        if let Err(e) = self
+            .session
             .add_tracker(id, new_url.to_string(), tier)
-            .await?;
+            .await
+        {
+            let _ = self.session.add_tracker(id, url.to_string(), tier).await;
+            self.invalidate_trackers(hash);
+            return Err(e.into());
+        }
         self.invalidate_trackers(hash);
         Ok(())
     }
@@ -910,15 +992,24 @@ impl Daemon {
         Ok(self.session.status(id).await?.web_seed_urls)
     }
 
+    fn check_web_seed_url(u: &str) -> ApiResult<()> {
+        let l = u.to_ascii_lowercase();
+        let ok = (l.starts_with("http://") || l.starts_with("https://"))
+            && u.len() > if l.starts_with("https://") { 8 } else { 7 }
+            && !u.chars().any(|c| c.is_control() || c.is_whitespace());
+        if ok {
+            Ok(())
+        } else {
+            Err(ApiError::bad_request(format!(
+                "{u:?} is not an http(s) URL"
+            )))
+        }
+    }
+
     /// Add web seeds.
     pub(crate) async fn add_web_seeds(&self, id: TorrentId, urls: &[String]) -> ApiResult<()> {
         for u in urls {
-            let l = u.to_ascii_lowercase();
-            if !(l.starts_with("http://") || l.starts_with("https://")) {
-                return Err(ApiError::bad_request(format!(
-                    "{u:?} is not an http(s) URL"
-                )));
-            }
+            Self::check_web_seed_url(u)?;
         }
         for u in urls {
             self.session.add_web_seed(id, u.clone()).await?;
@@ -947,8 +1038,23 @@ impl Daemon {
         url: &str,
         new_url: &str,
     ) -> ApiResult<()> {
-        self.remove_web_seeds(id, &[url.to_string()]).await?;
-        self.add_web_seeds(id, &[new_url.to_string()]).await
+        Self::check_web_seed_url(new_url)?;
+        let existing = self.web_seeds(id).await?;
+        if !existing.iter().any(|u| u == url) {
+            return Err(ApiError::not_found(format!("no web seed {url:?}")));
+        }
+        if url == new_url {
+            return Ok(());
+        }
+        if existing.iter().any(|u| u == new_url) {
+            return Err(ApiError::conflict(format!("web seed {new_url:?} exists")));
+        }
+        self.session.remove_web_seed(id, url.to_string()).await?;
+        if let Err(e) = self.session.add_web_seed(id, new_url.to_string()).await {
+            let _ = self.session.add_web_seed(id, url.to_string()).await;
+            return Err(e.into());
+        }
+        Ok(())
     }
 
     /// Connected peers.

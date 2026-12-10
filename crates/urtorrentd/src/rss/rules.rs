@@ -25,6 +25,10 @@ use crate::model::RssRule;
 
 /// Largest compiled regular expression.
 const REGEX_SIZE: usize = 1 << 20;
+/// Longest `must_contain` / `must_not_contain` expression accepted.
+const MAX_EXPR_LEN: usize = 2048;
+/// Most wildcard terms across all alternatives.
+const MAX_TERMS: usize = 128;
 
 fn regex(pattern: &str) -> Result<Regex, String> {
     RegexBuilder::new(pattern)
@@ -62,15 +66,23 @@ impl Terms {
         if s.is_empty() {
             return Ok(Terms::Empty);
         }
+        if s.len() > MAX_EXPR_LEN {
+            return Err(format!("is longer than {MAX_EXPR_LEN} bytes"));
+        }
         if use_regex {
             return regex(s).map(Terms::Regex);
         }
         let mut alts = Vec::new();
+        let mut total_terms = 0usize;
         for alt in s.split('|') {
-            let words = alt
-                .split_whitespace()
-                .map(|w| regex(&wildcard(w)).map(|r| (w.to_string(), r)))
-                .collect::<Result<Vec<_>, _>>()?;
+            let mut words = Vec::new();
+            for w in alt.split_whitespace() {
+                total_terms += 1;
+                if total_terms > MAX_TERMS {
+                    return Err(format!("has more than {MAX_TERMS} terms"));
+                }
+                words.push((w.to_string(), regex(&wildcard(w))?));
+            }
             if !words.is_empty() {
                 alts.push(words);
             }
@@ -193,12 +205,33 @@ enum Episode {
     Dated(String),
 }
 
-static SXE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| regex(r"\bs(\d{1,4})[ ._-]?e(\d{1,4})(?:[ ._-]?-?[ ._-]?e(\d{1,4}))?").ok());
-static NXN: LazyLock<Option<Regex>> = LazyLock::new(|| regex(r"\b(\d{1,2})x(\d{1,3})\b").ok());
-static DATE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| regex(r"\b((?:19|20)\d{2})[. _-](\d{2})[. _-](\d{2})\b").ok());
-static REPACK: LazyLock<Option<Regex>> = LazyLock::new(|| regex(r"\b(repack|proper)\b").ok());
+static SXE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    regex(
+        r"(?:^|[^A-Za-z0-9])s(\d{1,4})[ ._-]?e(\d{1,4})(?:[ ._-]?-?[ ._-]?e(\d{1,4}))?(?:$|[^0-9])",
+    )
+    .ok()
+});
+static NXN: LazyLock<Option<Regex>> =
+    LazyLock::new(|| regex(r"(?:^|[^A-Za-z0-9])(\d{1,2})x(\d{1,3})(?:$|[^A-Za-z0-9])").ok());
+static DATE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    regex(r"(?:^|[^A-Za-z0-9])((?:19|20)\d{2})[. _-](\d{2})[. _-](\d{2})(?:$|[^A-Za-z0-9])").ok()
+});
+static REPACK: LazyLock<Option<Regex>> =
+    LazyLock::new(|| regex(r"(?:^|[^A-Za-z0-9])(repack|proper)(?:$|[^A-Za-z0-9])").ok());
+
+/// Whether `base` (e.g. `1x2` or `2026-09-24`) is already covered by `matched`.
+/// A recorded repack covers both regular and repack releases of that episode;
+/// legacy combined keys (`1x1+1x2`, `1x1+1x2:repack`) are recognised too.
+fn episode_seen(matched: &[String], base: &str, is_repack: bool) -> bool {
+    matched.iter().any(|entry| {
+        let (entry_base, entry_repack) = match entry.strip_suffix(":repack") {
+            Some(b) => (b, true),
+            None => (entry.as_str(), false),
+        };
+        let covers = entry_base.split('+').any(|part| part == base);
+        covers && (!is_repack || entry_repack)
+    })
+}
 
 fn episode(title: &str) -> Option<Episode> {
     let num = |m: Option<regex::Match<'_>>| m.and_then(|m| m.as_str().parse::<u32>().ok());
@@ -251,14 +284,14 @@ impl Matcher {
     }
 
     /// Whether `rule` takes the article `title` at `now`: `None` = no;
-    /// `Some(key)` = yes, with the episode to remember (smart filter).
+    /// `Some(keys)` = yes, with the episode keys to remember (smart filter).
     pub fn take(
         &self,
         rule: &RssRule,
         title: &str,
         now: u64,
         repacks: bool,
-    ) -> Option<Option<String>> {
+    ) -> Option<Vec<String>> {
         self.judge(rule, title, now, repacks).ok()
     }
 
@@ -269,7 +302,7 @@ impl Matcher {
         title: &str,
         now: u64,
         repacks: bool,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Vec<String>, String> {
         if !rule.enabled {
             return Err("the rule is off".to_string());
         }
@@ -309,26 +342,37 @@ impl Matcher {
             }
         }
         if !rule.smart_filter {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         let Some(ep) = ep else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
-        let mut key = match ep {
-            Episode::Numbered { season, episodes } => episodes
-                .iter()
-                .map(|e| format!("{season}x{e}"))
-                .collect::<Vec<_>>()
-                .join("+"),
-            Episode::Dated(d) => d,
+        let bases: Vec<String> = match ep {
+            Episode::Numbered { season, episodes } => {
+                episodes.iter().map(|e| format!("{season}x{e}")).collect()
+            }
+            Episode::Dated(d) => vec![d],
         };
-        if repacks && REPACK.as_ref().is_some_and(|r| r.is_match(title)) {
-            key.push_str(":repack");
+        let is_repack = repacks && REPACK.as_ref().is_some_and(|r| r.is_match(title));
+        let unseen: Vec<String> = bases
+            .iter()
+            .filter(|b| !episode_seen(&rule.matched_episodes, b, is_repack))
+            .map(|b| {
+                if is_repack {
+                    format!("{b}:repack")
+                } else {
+                    b.clone()
+                }
+            })
+            .collect();
+        if unseen.is_empty() {
+            let label = bases.join("+");
+            let suffix = if is_repack { ":repack" } else { "" };
+            return Err(format!(
+                "episode {label}{suffix} was taken before (smart filter)"
+            ));
         }
-        if rule.matched_episodes.contains(&key) {
-            return Err(format!("episode {key} was taken before (smart filter)"));
-        }
-        Ok(Some(key))
+        Ok(unseen)
     }
 }
 
@@ -385,6 +429,8 @@ mod tests {
         assert!(!takes(&r, "Show S01E03"));
         assert!(!takes(&r, "Show S02E02"));
         assert!(takes(&r, "Show S02E03"));
+        assert!(takes(&r, "Show_S01E02_1080p"), "underscore boundaries");
+        assert!(takes(&r, "Show_1x09_720p"), "underscore NxN boundaries");
         assert!(
             takes(&r, "Show S05E01"),
             "an open range takes later seasons"
@@ -394,43 +440,61 @@ mod tests {
             "a multi-episode release with one wanted"
         );
         assert!(!takes(&r, "Show 2026.09.24"), "no episode number");
+        assert_eq!(
+            episode("Daily_Show_2026_09_24_1080p"),
+            Some(Episode::Dated("2026-09-24".into()))
+        );
         for bad in ["x2;", "0x1;", "1x;", "1x5-3;", "one"] {
             assert!(
                 Matcher::new(&rule("", "", false, bad, false)).is_err(),
                 "{bad}"
             );
         }
+        assert!(Matcher::new(&rule(&"a ".repeat(MAX_TERMS + 1), "", false, "", false)).is_err());
+        assert!(Matcher::new(&rule(&"x".repeat(MAX_EXPR_LEN + 1), "", false, "", false)).is_err());
     }
 
     #[test]
     fn the_smart_filter_takes_an_episode_once() {
         let mut r = rule("show", "", false, "", true);
         let m = Matcher::new(&r).unwrap();
-        let key = m.take(&r, "Show.S01E02.720p", 0, true).unwrap().unwrap();
-        assert_eq!(key, "1x2");
-        r.matched_episodes.push(key);
+        let keys = m.take(&r, "Show.S01E02.720p", 0, true).unwrap();
+        assert_eq!(keys, ["1x2"]);
+        r.matched_episodes.extend(keys);
         assert!(m.take(&r, "Show.S01E02.1080p", 0, true).is_none());
-        let repack = m
-            .take(&r, "Show.S01E02.REPACK.1080p", 0, true)
-            .unwrap()
-            .unwrap();
-        assert_eq!(repack, "1x2:repack");
+        let repack = m.take(&r, "Show.S01E02.REPACK.1080p", 0, true).unwrap();
+        assert_eq!(repack, ["1x2:repack"]);
         assert!(
             m.take(&r, "Show.S01E02.REPACK.1080p", 0, false).is_none(),
             "repacks off: the same episode"
         );
-        r.matched_episodes.push(repack);
+        r.matched_episodes.extend(repack);
         assert!(m.take(&r, "Show.S01E02.PROPER", 0, true).is_none());
         assert_eq!(
-            m.take(&r, "Show 2026-09-24 Guest", 0, true)
-                .unwrap()
-                .unwrap(),
-            "2026-09-24"
+            m.take(&r, "Show 2026-09-24 Guest", 0, true).unwrap(),
+            ["2026-09-24"]
         );
         assert_eq!(
             m.take(&r, "Show special", 0, true),
-            Some(None),
+            Some(Vec::new()),
             "nothing to remember"
+        );
+        // Repack before regular: the regular release is skipped too.
+        let mut r2 = rule("show", "", false, "", true);
+        let m2 = Matcher::new(&r2).unwrap();
+        let k = m2.take(&r2, "Show_S01E03_REPACK_1080p", 0, true).unwrap();
+        assert_eq!(k, ["1x3:repack"]);
+        r2.matched_episodes.extend(k);
+        assert!(m2.take(&r2, "Show_S01E03_1080p", 0, true).is_none());
+        // Multi-episode tracks each episode individually.
+        let k = m2.take(&r2, "Show_S01E04-E05_1080p", 0, true).unwrap();
+        assert_eq!(k, ["1x4", "1x5"]);
+        r2.matched_episodes.extend(k);
+        assert!(m2.take(&r2, "Show.S01E04.1080p", 0, true).is_none());
+        assert!(m2.take(&r2, "Show.S01E05.1080p", 0, true).is_none());
+        assert_eq!(
+            m2.take(&r2, "Show.S01E05-E06.1080p", 0, true).unwrap(),
+            ["1x6"]
         );
     }
 

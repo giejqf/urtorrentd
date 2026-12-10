@@ -1177,3 +1177,99 @@ async fn category_share_limits_apply_to_torrents_that_defer() {
     );
     t.stop().await;
 }
+
+#[tokio::test]
+async fn rename_file_refuses_absolute_paths_and_invalid_inputs() {
+    let t = TestDaemon::start(101, |_| {}).await;
+    let f = fixture(
+        "check.bin",
+        &[("check.bin", 32_768)],
+        16_384,
+        None,
+        false,
+        101,
+    );
+    let h = t.add(&f, json!({"stopped": true})).await;
+
+    // urtorrent 0.14.4 refuses absolute target paths on rename_file.
+    let (s, v) = t
+        .post(
+            &format!("/api/v1/torrents/{h}/files/rename"),
+            json!({"old_path": "check.bin", "new_path": "/tmp/escape.bin"}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+
+    // Traversal category names and negative share-limit ratios are refused.
+    for bad_cat in [".", "..", "a/../b"] {
+        let (s, v) = t.post("/api/v1/categories", json!({"name": bad_cat})).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad_cat}: {v}");
+    }
+    let (s, v) = t
+        .post(
+            "/api/v1/torrents/share-limits",
+            json!({
+                "hashes": [h],
+                "share_limits": {
+                    "ratio": {"mode": "limit", "value": -1.0},
+                    "seeding_time": {"mode": "global"},
+                    "inactive_seeding_time": {"mode": "global"},
+                    "action": null
+                }
+            }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    t.stop().await;
+}
+
+#[tokio::test]
+async fn held_magnets_respect_queue_after_layout_release() {
+    let seeder = TestDaemon::start(102, |_| {}).await;
+    let leecher = TestDaemon::start(103, |_| {}).await;
+    let f = fixture(
+        "Album",
+        &[("track1.flac", 32_768), ("track2.flac", 32_768)],
+        16_384,
+        None,
+        false,
+        102,
+    );
+    f.write_to(&seeder.save_path());
+    let hash = seeder.add(&f, json!({})).await;
+    seeder
+        .wait_for(&hash, "seeding", 30, |x| x["state"] == "seeding")
+        .await;
+
+    // A normal (non-forced) magnet held for content_layout must release into
+    // auto-managed queue mode (`forced == false`), not force-start.
+    let (s, v) = leecher
+        .post(
+            "/api/v1/torrents",
+            json!({"urls": [hash.clone()], "options": {"content_layout": "no_subfolder"}}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, _) = leecher
+        .post(
+            "/api/v1/torrents/peers",
+            json!({"hashes": [hash.clone()], "peers": [seeder.peer_addr()]}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    let done = leecher
+        .wait_for(&hash, "complete after layout release", 30, |x| {
+            x["complete"] == true
+        })
+        .await;
+    assert_eq!(
+        done["forced"], false,
+        "held magnet should not be force-started: {done}"
+    );
+    assert_eq!(
+        std::fs::read(leecher.save_path().join("track1.flac")).unwrap(),
+        f.files[0].1
+    );
+    seeder.stop().await;
+    leecher.stop().await;
+}

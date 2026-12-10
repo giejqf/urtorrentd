@@ -221,6 +221,7 @@ impl Batch {
     /// Nothing to write.
     pub fn is_empty(&self) -> bool {
         self.period.is_none()
+            && self.meta.is_empty()
             && self.traffic.is_empty()
             && self.days.is_empty()
             && self.session.is_empty()
@@ -821,6 +822,14 @@ impl StatsDb {
                 }
                 .map_err(db_err)?;
             }
+            // Update metadata for known torrents even if they had no traffic
+            // or events in this batch (e.g. a stopped torrent renamed or
+            // re-categorised).
+            for (hash, meta) in &b.meta {
+                if !new.contains_key(hash) && ids.contains_key(hash) {
+                    ensure(&tx, ids, &mut new, hash, Some(meta)).map_err(db_err)?;
+                }
+            }
         }
         tx.commit().map_err(db_err)?;
         ids.extend(new);
@@ -969,7 +978,9 @@ impl StatsDb {
         };
         tx.commit().map_err(db_err)?;
         ids.clear();
-        conn.execute_batch("VACUUM").map_err(db_err)?;
+        if let Err(e) = conn.execute_batch("VACUUM") {
+            tracing::warn!("statistics database vacuum after clear: {e}");
+        }
         Ok(period)
     }
 
@@ -1002,8 +1013,10 @@ impl StatsDb {
         for h in &hashes {
             ids.remove(h);
         }
-        if !hashes.is_empty() {
-            conn.execute_batch("VACUUM").map_err(db_err)?;
+        if !hashes.is_empty()
+            && let Err(e) = conn.execute_batch("VACUUM")
+        {
+            tracing::warn!("statistics database vacuum after purge: {e}");
         }
         Ok(u64::try_from(hashes.len()).unwrap_or(u64::MAX))
     }
@@ -1505,7 +1518,8 @@ impl StatsDb {
              FROM {table} x JOIN torrents tr ON tr.id = x.torrent {join}
              WHERE x.t BETWEEN :from AND :to {step_filter}
                AND (k IN (SELECT value FROM json_each(:keys)) OR (:none AND k IS NULL))
-             GROUP BY x.t, k ORDER BY x.t, k"
+             GROUP BY x.t, k HAVING sum(x.downloaded) > 0 OR sum(x.uploaded) > 0
+             ORDER BY x.t, k"
         );
         let secs = step.secs();
         let mut p: Vec<(&str, &dyn rusqlite::ToSql)> = vec![
@@ -1596,7 +1610,7 @@ impl StatsDb {
              FROM {table} x JOIN torrents tr ON tr.id = x.torrent
              WHERE x.t BETWEEN :from AND :to {step_filter}
                AND (k IN (SELECT value FROM json_each(:keys)) OR (:none AND k IS NULL))
-             GROUP BY x.t, k"
+             GROUP BY x.t, k HAVING sum(x.downloaded) > 0 OR sum(x.uploaded) > 0"
         );
         let secs = step.secs();
         let mut p: Vec<(&str, &dyn rusqlite::ToSql)> = vec![
@@ -2013,10 +2027,15 @@ mod tests {
             announces,
             vec![("t.gone".into(), 0, 4), ("t.one".into(), 3, 1)]
         );
-        // A category change moves the torrent's history with it.
+        // A category change on an idle/stopped torrent (no traffic rows) still
+        // updates its metadata in stats.db, while unknown torrents are not inserted.
+        let unknown = "4444444444444444444444444444444444444444";
         db.write(&Batch {
-            meta: [(H2.to_string(), meta(Some("iso"), &[], "t.two"))].into(),
-            traffic: vec![(H2.into(), StatsStep::Hour, 0, traffic(0, 0, 0))],
+            meta: [
+                (H2.to_string(), meta(Some("iso"), &[], "t.two")),
+                (unknown.to_string(), meta(Some("iso"), &[], "t.two")),
+            ]
+            .into(),
             ..Default::default()
         })
         .unwrap();
@@ -2025,6 +2044,7 @@ mod tests {
                 .unwrap(),
             vec![(Some("iso".into()), 5, 20, 1)]
         );
+        assert!(db.torrent(unknown).unwrap().is_none());
     }
 
     #[test]

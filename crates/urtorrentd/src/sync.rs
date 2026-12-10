@@ -173,12 +173,18 @@ fn publish<R: Row>(
                 old: old.clone(),
             });
         } else if clock_minute(&key, now, epoch) > clock_minute(&key, old.at, epoch) {
-            due.push(Candidate {
-                key,
-                row,
-                main,
-                old: old.clone(),
-            });
+            if fingerprint(&row) != old.print {
+                due.push(Candidate {
+                    key,
+                    row,
+                    main,
+                    old: old.clone(),
+                });
+            } else {
+                let mut kept = old.clone();
+                kept.at = now;
+                out.insert(key, kept);
+            }
         } else {
             out.insert(key, old.clone());
         }

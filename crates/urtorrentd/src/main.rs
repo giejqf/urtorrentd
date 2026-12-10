@@ -135,9 +135,13 @@ async fn run(
             api::BASE
         );
     }
-    let listener = tokio::net::TcpListener::bind(api_listen)
-        .await
-        .map_err(|e| format!("cannot listen on {api_listen}: {e}"))?;
+    let listener = match tokio::net::TcpListener::bind(api_listen).await {
+        Ok(l) => l,
+        Err(e) => {
+            daemon.shutdown().await;
+            return Err(format!("cannot listen on {api_listen}: {e}"));
+        }
+    };
     tracing::info!("API listening on http://{api_listen}{}", api::BASE);
     match &ui {
         Some(ui) => tracing::info!("web UI on http://{api_listen}/ ({})", ui.describe()),
@@ -172,14 +176,22 @@ fn re_exec() -> String {
 }
 
 fn passwd(data_dir: PathBuf, username: String) -> Result<(), String> {
+    let username = username.trim().to_string();
+    if username.is_empty() || username.len() > 128 {
+        return Err("the user name must be 1 to 128 characters".into());
+    }
     let mut line = String::new();
     std::io::stdin()
         .lock()
         .read_line(&mut line)
         .map_err(|e| e.to_string())?;
     let password = line.trim_end_matches(['\r', '\n']);
-    if password.chars().count() < 8 {
+    let len = password.chars().count();
+    if len < 8 {
         return Err("the password needs at least 8 characters".into());
+    }
+    if len > 1024 {
+        return Err("the password is at most 1024 characters".into());
     }
     let store = Store::open(data_dir).map_err(|e| e.to_string())?;
     let mut creds: Credentials = store

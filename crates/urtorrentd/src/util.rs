@@ -228,6 +228,34 @@ pub fn patch_field<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>
     T::deserialize(d).map(Some)
 }
 
+/// Validate and lexically normalize an absolute path (no NUL bytes, `.` / `..`
+/// resolved, no trailing slash except `/`).
+pub fn normalize_abs_path(path: &str, name: &str) -> Result<String, String> {
+    if path.contains('\0') {
+        return Err(format!("{name} must not contain NUL bytes"));
+    }
+    let p = std::path::Path::new(path);
+    if !p.is_absolute() {
+        return Err(format!("{name} must be an absolute path"));
+    }
+    let mut out = std::path::PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::RootDir => out.push("/"),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::Normal(seg) => out.push(seg),
+            std::path::Component::Prefix(_) => {}
+        }
+    }
+    if out.as_os_str().is_empty() {
+        out.push("/");
+    }
+    Ok(out.to_string_lossy().into_owned())
+}
+
 /// Run blocking work (file I/O) off the async runtime.
 pub async fn blocking<T, F>(f: F) -> std::io::Result<T>
 where
