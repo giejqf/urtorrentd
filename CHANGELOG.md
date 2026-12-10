@@ -24,8 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Web UI rough edges:
   - Restored visible `:focus-visible` keyboard focus rings, fixed sheet header
     close-button overlap, guarded `article-panel` links against non-http(s) URLs,
-    redacted URLs in overview tracker errors and add-dialog URL names, preserved
-    dirty settings drafts across background invalidations, stabilized keyed lists
+    redacted URLs in overview tracker errors and add-dialog URL names, settings
+    pages take changes made elsewhere (a GeoIP download, another client) into
+    the fields not being edited and keep the edits, stabilized keyed lists
     in Webhooks and Trackers so inline editors survive polling, guarded keyboard
     shortcuts against `Alt` and empty selections, guarded `NewKeyDialog` copy
     state and cookie-jar error state, and fixed timeline, stats, RSS and drag-drop

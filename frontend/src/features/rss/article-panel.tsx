@@ -79,7 +79,9 @@ export function ArticlePanel(props: {
     if (!raw) return null;
     try {
       const u = new URL(raw);
-      return u.protocol === "http:" || u.protocol === "https:" ? raw : null;
+      // The parsed form: a browser would read `http:foo` as a path on this
+      // origin, `new URL` as the host `foo`.
+      return u.protocol === "http:" || u.protocol === "https:" ? u.href : null;
     } catch {
       return null;
     }

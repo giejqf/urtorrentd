@@ -20,7 +20,7 @@ import {
   Show,
   untrack,
 } from "solid-js";
-import { createStore, reconcile, type SetStoreFunction } from "solid-js/store";
+import { createStore, reconcile, type SetStoreFunction, unwrap as plain } from "solid-js/store";
 import { toast } from "solid-sonner";
 
 import { api, ApiError, type Schemas, unwrap } from "~/api/client";
@@ -84,20 +84,21 @@ export function createSettingsForm<D extends object, F extends keyof D & string>
   const firstError = () => Object.values<string | undefined>(diff().errors)[0] ?? null;
   const dirty = () => diff().changed.size > 0;
 
-  // A background refresh updates a clean draft, but never wipes unsaved edits.
+  // Settings that change in the background (another client, a GeoIP
+  // download that sets the paths, a revert) come into the draft field by
+  // field: a field edited here (it differs from the settings it was drafted
+  // from) keeps the edit, every other field takes the new value. Testing
+  // `dirty()` instead would compare the draft with the new settings, so any
+  // field changed elsewhere would look edited and nothing would follow.
   createEffect(
     on(
       saved,
-      (s) => {
-        if (untrack(dirty)) return;
-        setDraft(
-          reconcile(
-            draftOf(
-              s,
-              untrack(() => draft),
-            ),
-          ),
-        );
+      (s, before) => {
+        const current = untrack(() => structuredClone(plain(draft)) as D);
+        const edited = before ? untrack(() => diffOf(before, draft).changed) : new Set<F>();
+        const next = draftOf(s, current);
+        for (const f of edited) next[f] = current[f];
+        setDraft(reconcile(next));
       },
       { defer: true },
     ),

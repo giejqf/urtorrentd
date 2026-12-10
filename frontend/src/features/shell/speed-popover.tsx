@@ -36,6 +36,8 @@ export function SpeedPopover(props: { children: JSX.Element; class?: string; lab
   const [up, setUp] = createSignal("");
   let seeded = false;
   const saving: Partial<Record<Which, boolean>> = {};
+  // A value entered while its limit is being saved: saved next (the last one).
+  const queued = new Map<Which, string>();
   // Seed once each time the popover opens, without clobbering sibling edits.
   createEffect(
     on(
@@ -53,7 +55,10 @@ export function SpeedPopover(props: { children: JSX.Element; class?: string; lab
     ),
   );
   const save = async (which: Which, text: string) => {
-    if (saving[which]) return;
+    if (saving[which]) {
+      queued.set(which, text);
+      return;
+    }
     const bytes = parseKb(text);
     if (bytes === undefined) {
       toast.error("A limit is a number of kB/s, or empty for none.");
@@ -71,6 +76,9 @@ export function SpeedPopover(props: { children: JSX.Element; class?: string; lab
       toast.error(e instanceof ApiError ? e.message : "The limit was not saved.");
     } finally {
       saving[which] = false;
+      const again = queued.get(which);
+      queued.delete(which);
+      if (again !== undefined) void save(which, again);
     }
   };
   const alt = () => live.state.transfer?.alt_speed_enabled ?? false;

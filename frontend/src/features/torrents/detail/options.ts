@@ -352,8 +352,9 @@ export function optionsDiff(base: OptionsDraft, d: OptionsDraft): OptionsChange 
       out.location = path;
     }
   }
+  // So does the download path (its field is disabled then).
   const dl = d.download_path.trim();
-  if (dl !== base.download_path.trim()) {
+  if (!d.auto_management && dl !== base.download_path.trim()) {
     if (dl !== "" && !isAbsolute(dl)) errors.download_path = "An absolute path, or empty for none.";
     else {
       changed.add("download_path");

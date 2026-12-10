@@ -235,8 +235,9 @@ export function CommandPalette(props: { open: boolean; onOpenChange: (open: bool
 
   // Keys that work anywhere.
   const onKey = (e: KeyboardEvent) => {
+    // Ctrl/⌘ K works over sheets and popovers too (`isOpenModal` counts
+    // them: the torrent detail is a sheet on mid-size screens).
     if (e.key.toLowerCase() === "k" && (e.metaKey || e.ctrlKey) && !e.altKey) {
-      if (!props.open && isOpenModal()) return;
       e.preventDefault();
       e.stopPropagation();
       setOpen(!props.open);
