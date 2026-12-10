@@ -13,7 +13,7 @@ import { api, ApiError, type Schemas, unwrap } from "~/api/client";
 type BulkResult = Schemas["BulkResult"];
 type QueueMoveTo = Schemas["QueueMoveTo"];
 
-function report(what: string, r: BulkResult): BulkResult {
+export function reportBulk(what: string, r: BulkResult): BulkResult {
   const missed = r.not_found.length + r.failed.length;
   if (missed > 0) {
     const why = r.failed[0]?.error.message ?? "no such torrent";
@@ -24,7 +24,7 @@ function report(what: string, r: BulkResult): BulkResult {
 
 async function run(what: string, call: () => Promise<BulkResult>): Promise<BulkResult | null> {
   try {
-    return report(what, await call());
+    return reportBulk(what, await call());
   } catch (e) {
     toast.error(`${what}: ${e instanceof ApiError ? e.message : "failed"}`);
     return null;

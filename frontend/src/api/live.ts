@@ -28,13 +28,14 @@ export function emptyLive(): LiveState {
 
 /**
  * The torrents an update finishes: known before as incomplete, complete in
- * it (a full snapshot says nothing about what changed, so none).
+ * it. On the first full snapshot `before` is empty so nothing fires; on a
+ * full snapshot after a reconnect, torrents that finished while away still
+ * trigger.
  */
 export function finishedIn(
   before: Readonly<Record<string, Pick<TorrentSummary, "complete">>>,
   u: SyncResponse,
 ): TorrentSummary[] {
-  if (u.full) return [];
   return Object.entries(u.torrents).flatMap(([hash, t]) =>
     before[hash]?.complete === false && t.complete ? [t] : [],
   );
@@ -133,6 +134,7 @@ export function connectLive(opts: LiveOptions): LiveConnection {
   let backoff = 1_000;
   let closed = false;
   let received = false;
+  let gen = 0;
 
   const report = (c: Connection) => {
     if (!closed) opts.onConnection(c);
@@ -140,6 +142,7 @@ export function connectLive(opts: LiveOptions): LiveConnection {
 
   const open = () => {
     if (closed) return;
+    gen += 1;
     source?.close();
     const target = rev === null ? url : `${url}?rev=${rev}`;
     const es = new ES(target, { withCredentials: true });
@@ -157,7 +160,7 @@ export function connectLive(opts: LiveOptions): LiveConnection {
     es.addEventListener("error", () => {
       if (source !== es) return;
       if (es.readyState === ES.CLOSED) {
-        void diagnose();
+        void diagnose(gen);
       } else {
         report("reconnecting");
       }
@@ -173,16 +176,19 @@ export function connectLive(opts: LiveOptions): LiveConnection {
     backoff = Math.min(backoff * 2, MAX_BACKOFF);
   };
 
-  const diagnose = async () => {
+  const diagnose = async (run: number) => {
     source?.close();
     source = null;
     try {
       const status = await doFetch("/api/v1/auth/status", { credentials: "same-origin" });
+      if (closed || gen !== run) return;
       if (!status.ok) return retry("stopped");
       const app = await doFetch("/api/v1/app", { credentials: "same-origin" });
+      if (closed || gen !== run) return;
       if (app.status === 401) return report("signed_out");
       retry(app.ok ? "reconnecting" : "stopped");
     } catch {
+      if (closed || gen !== run) return;
       retry("stopped");
     }
   };
@@ -192,6 +198,7 @@ export function connectLive(opts: LiveOptions): LiveConnection {
   return {
     close() {
       closed = true;
+      gen += 1;
       if (timer !== null) cancel(timer);
       source?.close();
       source = null;

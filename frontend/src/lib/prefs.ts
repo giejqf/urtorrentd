@@ -19,21 +19,30 @@ export function usePref<T>(
   const key = PREFIX + name;
   const [value, setValue] = createSignal<T>(fallback);
   let touched = false;
+  let pending: { value: T } | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const flush = () => {
+    if (!pending) return;
+    const v = pending.value;
+    pending = null;
+    void unwrap(api.PATCH("/api/v1/client-data", { body: { [key]: v } })).catch(() => undefined);
+  };
   void unwrap(api.GET("/api/v1/client-data", { params: { query: { keys: key } } }))
     .then((data) => {
       const stored = data[key];
       if (!touched && valid(stored)) setValue(() => stored);
     })
     .catch(() => undefined);
-  onCleanup(() => clearTimeout(timer));
+  onCleanup(() => {
+    clearTimeout(timer);
+    flush();
+  });
   const set = (v: T) => {
     touched = true;
     setValue(() => v);
+    pending = { value: v };
     clearTimeout(timer);
-    timer = setTimeout(() => {
-      void unwrap(api.PATCH("/api/v1/client-data", { body: { [key]: v } })).catch(() => undefined);
-    }, 400);
+    timer = setTimeout(flush, 400);
   };
   return [value, set];
 }

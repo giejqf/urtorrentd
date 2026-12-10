@@ -9,6 +9,7 @@ import * as AlertDialogPrimitive from "@kobalte/core/alert-dialog";
 import type { PolymorphicProps } from "@kobalte/core/polymorphic";
 
 import { dialogContent, dialogOverlay, dialogPositioner } from "~/components/ui/dialog";
+import { fromToast } from "~/components/ui/sonner";
 import { cn } from "~/lib/utils";
 
 // A question that needs an answer (delete, shut down): no close button, the
@@ -26,13 +27,31 @@ type AlertDialogContentProps<T extends ValidComponent = "div"> =
 const AlertDialogContent = <T extends ValidComponent = "div">(
   props: PolymorphicProps<T, AlertDialogContentProps<T>>,
 ) => {
-  const [local, others] = splitProps(props as AlertDialogContentProps, ["class", "children"]);
+  const [local, others] = splitProps(props as AlertDialogContentProps, [
+    "class",
+    "children",
+    "onPointerDownOutside",
+    "onFocusOutside",
+    "onInteractOutside",
+  ]);
   return (
     <AlertDialogPrimitive.Portal>
       <AlertDialogPrimitive.Overlay class={dialogOverlay} />
       <div class={dialogPositioner}>
         <AlertDialogPrimitive.Content
           class={cn(dialogContent, "max-w-md", local.class)}
+          onPointerDownOutside={(e) => {
+            if (fromToast(e)) e.preventDefault();
+            local.onPointerDownOutside?.(e);
+          }}
+          onFocusOutside={(e) => {
+            if (fromToast(e)) e.preventDefault();
+            local.onFocusOutside?.(e);
+          }}
+          onInteractOutside={(e) => {
+            if (fromToast(e)) e.preventDefault();
+            local.onInteractOutside?.(e);
+          }}
           {...others}
         >
           {local.children}

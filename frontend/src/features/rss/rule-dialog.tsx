@@ -266,10 +266,12 @@ export function RuleDialog(props: {
             body: { name: to },
           }),
         );
+        toast.success(reset() ? "Rule saved; what it took is forgotten" : "Rule saved");
         props.onRenamed(to);
+      } else {
+        toast.success(reset() ? "Rule saved; what it took is forgotten" : "Rule saved");
+        props.onClose();
       }
-      toast.success(reset() ? "Rule saved; what it took is forgotten" : "Rule saved");
-      props.onClose();
     } catch (e) {
       setError(e instanceof ApiError ? e.message : "The rule could not be saved.");
     } finally {
@@ -318,7 +320,7 @@ export function RuleDialog(props: {
             ×
           </Button>
         </div>
-        <div class="grid min-h-0 grid-cols-[minmax(0,1fr)_380px] border-t border-divider">
+        <div class="grid min-h-0 grid-cols-1 border-t border-divider md:grid-cols-[minmax(0,1fr)_380px]">
           <form
             class="flex min-h-0 flex-col gap-4 overflow-auto px-5 py-4"
             aria-label={`Rule ${rule().name}`}
@@ -636,7 +638,10 @@ export function RuleSummary(props: {
   const o = () => props.rule.add_options;
   return (
     <div class="flex h-full min-h-0 flex-col bg-card">
-      <div class="flex h-12 flex-none items-center gap-2 border-b border-divider pr-3 pl-4">
+      <div
+        data-sheet-header=""
+        class="flex h-12 flex-none items-center gap-2 border-b border-divider pr-3 pl-4"
+      >
         <span class="min-w-0 flex-1 truncate text-sm text-subtle">
           Rule <span aria-hidden="true">›</span> {props.rule.name}
         </span>

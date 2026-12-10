@@ -142,7 +142,6 @@ export function lanes(
     const inRange = list.filter((e) => e.t >= from && e.t <= to);
     if (inRange.length === 0) continue;
     const first = list[0];
-    const removed = list.find((e) => e.kind === "removed")?.t ?? null;
     const segments: Segment[] = [];
     let state: LaneState | null = null;
     list.forEach((e, i) => {
@@ -151,7 +150,7 @@ export function lanes(
       if (s !== undefined) state = s;
       if (e.kind === "removed") return;
       const now = current(hash);
-      const end = next ? next.t : (removed ?? to);
+      const end = next ? next.t : to;
       const shown: LaneState = next
         ? (state ?? "unknown")
         : now

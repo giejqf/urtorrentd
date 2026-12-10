@@ -33,7 +33,7 @@ import { peerIp } from "~/features/stats/peers-view";
 import { dash, formatCount, formatDuration, formatPercent, formatRate } from "~/lib/format";
 import { cn } from "~/lib/utils";
 
-import { copy } from "../actions";
+import { copy, reportBulk } from "../actions";
 import { TabHeading } from "./parts";
 
 type TorrentSummary = Schemas["TorrentSummary"];
@@ -115,12 +115,17 @@ export function PeersTab(props: { torrent: TorrentSummary }) {
     const addresses = text.split(/[\s,]+/).filter((x) => x !== "");
     if (addresses.length === 0) return;
     try {
-      await unwrap(
-        api.POST("/api/v1/torrents/peers", { body: { hashes: [hash()], peers: addresses } }),
+      const r = reportBulk(
+        "Add peers",
+        await unwrap(
+          api.POST("/api/v1/torrents/peers", { body: { hashes: [hash()], peers: addresses } }),
+        ),
       );
-      toast.success(
-        `Asked to connect to ${addresses.length} ${addresses.length === 1 ? "peer" : "peers"}`,
-      );
+      if (r.failed.length === 0 && r.not_found.length === 0) {
+        toast.success(
+          `Asked to connect to ${addresses.length} ${addresses.length === 1 ? "peer" : "peers"}`,
+        );
+      }
     } catch (e) {
       toast.error(`Add peers: ${e instanceof ApiError ? e.message : "failed"}`);
     }

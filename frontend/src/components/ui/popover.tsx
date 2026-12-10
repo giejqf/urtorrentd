@@ -8,6 +8,7 @@ import { splitProps } from "solid-js";
 import type { PolymorphicProps } from "@kobalte/core/polymorphic";
 import * as PopoverPrimitive from "@kobalte/core/popover";
 
+import { fromToast } from "~/components/ui/sonner";
 import { cn } from "~/lib/utils";
 
 const PopoverTrigger = PopoverPrimitive.Trigger;
@@ -23,7 +24,12 @@ type PopoverContentProps<T extends ValidComponent = "div"> =
 const PopoverContent = <T extends ValidComponent = "div">(
   props: PolymorphicProps<T, PopoverContentProps<T>>,
 ) => {
-  const [local, others] = splitProps(props as PopoverContentProps, ["class"]);
+  const [local, others] = splitProps(props as PopoverContentProps, [
+    "class",
+    "onPointerDownOutside",
+    "onFocusOutside",
+    "onInteractOutside",
+  ]);
   return (
     <PopoverPrimitive.Portal>
       <PopoverPrimitive.Content
@@ -31,6 +37,18 @@ const PopoverContent = <T extends ValidComponent = "div">(
           "z-50 w-72 origin-[var(--kb-popover-content-transform-origin)] rounded-lg border border-border bg-popover p-3 text-popover-foreground shadow-menu outline-none data-[closed]:animate-out data-[closed]:fade-out-0 data-[closed]:zoom-out-95 data-[expanded]:animate-in data-[expanded]:fade-in-0 data-[expanded]:zoom-in-95",
           local.class,
         )}
+        onPointerDownOutside={(e) => {
+          if (fromToast(e)) e.preventDefault();
+          local.onPointerDownOutside?.(e);
+        }}
+        onFocusOutside={(e) => {
+          if (fromToast(e)) e.preventDefault();
+          local.onFocusOutside?.(e);
+        }}
+        onInteractOutside={(e) => {
+          if (fromToast(e)) e.preventDefault();
+          local.onInteractOutside?.(e);
+        }}
         {...others}
       />
     </PopoverPrimitive.Portal>

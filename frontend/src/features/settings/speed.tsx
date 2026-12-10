@@ -227,7 +227,7 @@ function SpeedForm(props: { saved: Schemas["Settings"] }) {
                 id="speed-from"
                 class="w-[90px]"
                 align="center"
-                inputMode="numeric"
+                inputMode="text"
                 value={draft.from}
                 onInput={(v) => set("from", v)}
                 changed={changed("from")}
@@ -239,7 +239,7 @@ function SpeedForm(props: { saved: Schemas["Settings"] }) {
                 label="Window ends at"
                 class="w-[90px]"
                 align="center"
-                inputMode="numeric"
+                inputMode="text"
                 value={draft.to}
                 onInput={(v) => set("to", v)}
                 changed={changed("to")}

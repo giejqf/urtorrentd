@@ -54,6 +54,7 @@ import { categoryDownloadPath } from "~/features/settings/paths";
 import { useAuth } from "~/features/auth/auth";
 import { useLive } from "~/features/shell/live";
 import { formatCount } from "~/lib/format";
+import { useSettled } from "~/lib/settled";
 import { cn } from "~/lib/utils";
 
 import {
@@ -225,12 +226,15 @@ function Body(props: {
     ratio: "",
     download: { touched: false, on: false, path: "" },
   });
-  // The daemon's defaults, once known.
+  // The daemon's defaults, seeded once so background settings refetches
+  // never overwrite fields the user already edited.
+  let seeded = false;
   createEffect(
     on(
       () => settings.data,
       (s) => {
-        if (!s) return;
+        if (!s || seeded) return;
+        seeded = true;
         setForm({
           savePath: s.save_path,
           layout: s.content_layout ?? "original",
@@ -356,13 +360,14 @@ function Body(props: {
       );
     }
     if (inMode().length === 0) props.onClose();
-    else
+    else if (props.mode === "links") {
       setLinks(
         inMode()
           .filter((s) => s.kind !== "file")
           .map((s) => s.text)
           .join("\n"),
       );
+    }
   };
 
   const watch = async (options: Schemas["AddOptions"]) => {
@@ -395,15 +400,16 @@ function Body(props: {
     }
   };
 
+  const folderPath = useSettled(() => folder().path);
   const folderFiles = createQuery(() => ({
-    queryKey: ["fs", "files", folder().path],
+    queryKey: ["fs", "files", folderPath()],
     queryFn: () =>
       unwrap(
         api.GET("/api/v1/fs/directory", {
-          params: { query: { path: folder().path, mode: "files" } },
+          params: { query: { path: folderPath(), mode: "files" } },
         }),
       ),
-    enabled: props.mode === "folder" && folder().path.startsWith("/"),
+    enabled: props.mode === "folder" && folderPath().startsWith("/"),
     retry: false,
   }));
   const watchable = () =>
@@ -726,7 +732,7 @@ function Body(props: {
             />
           </div>
 
-          <div class="grid grid-cols-3 gap-4">
+          <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
             <LimitInput
               id="add-download-limit"
               label="Download limit"
@@ -862,8 +868,9 @@ export function AddDialog(props: {
     on(
       () => props.open,
       (open) => {
-        if (open && (props.files?.length ?? 0) > 0) setMode("files");
-        else if (open && props.links) setMode("links");
+        if (!open) return;
+        if ((props.files?.length ?? 0) > 0) setMode("files");
+        else setMode("links");
       },
     ),
   );

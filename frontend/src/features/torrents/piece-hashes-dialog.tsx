@@ -84,7 +84,7 @@ function Body(props: { torrent: TorrentSummary }) {
     a.href = url;
     a.download = `${props.torrent.name}.sha1.txt`;
     a.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   return (

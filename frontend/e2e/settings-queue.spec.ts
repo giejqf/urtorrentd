@@ -119,7 +119,7 @@ test("share limits in the API's units, against the seeding torrents", async ({
   await page.getByRole("button", { name: "Inactive seeding time unit" }).click();
   await page.getByRole("option", { name: "hours" }).click();
   await page.getByRole("radio", { name: "Remove with files" }).click();
-  await expect(row).toContainText(/inactive time in ~11h 5\dm → remove with files/);
+  await expect(row).toContainText(/inactive time in ~(?:12h|11h 5\dm) → remove with files/);
   await expectAccessible(page);
 
   await page.getByRole("button", { name: /Save changes/ }).click();

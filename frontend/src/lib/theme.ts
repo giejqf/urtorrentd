@@ -83,6 +83,8 @@ interface Look {
   resolved: () => Theme;
   applied: () => Theme;
   setApplied: (t: Theme) => void;
+  appliedAccent: () => Accent;
+  setAppliedAccent: (a: Accent) => void;
 }
 
 // Made on first use, so modules that import this one load without a
@@ -96,14 +98,18 @@ function look(): Look {
     media.addEventListener("change", () => setSystemLight(media.matches));
     const resolved = () => resolveTheme(theme.get(), systemLight());
     const [applied, setApplied] = createSignal<Theme>(resolved());
+    const accent = kept("accent", isAccent, "blue");
+    const [appliedAccent, setAppliedAccent] = createSignal<Accent>(accent.get());
     return {
       theme,
-      accent: kept("accent", isAccent, "blue"),
+      accent,
       units: kept("units", isUnits, "decimal"),
       notify: kept("notify", isNotify, "off"),
       resolved,
       applied,
       setApplied,
+      appliedAccent,
+      setAppliedAccent,
     };
   });
   return made;
@@ -118,6 +124,8 @@ export const theme = (): Theme => look().resolved();
 export const appliedTheme = (): Theme => look().applied();
 /** The viewer's accent. */
 export const accentChoice = (): Accent => look().accent.get();
+/** The accent the page's tokens are in (for charts that copy `--brand`). */
+export const appliedAccent = (): Accent => look().appliedAccent();
 /** The viewer's units. */
 export const unitsChoice = (): Units => look().units.get();
 /** Whether the viewer wants a notification when a download finishes. */
@@ -132,6 +140,7 @@ function apply(): void {
   else root.dataset.accent = l.accent.get();
   setBinaryUnits(l.units.get() === "binary");
   l.setApplied(l.resolved());
+  l.setAppliedAccent(l.accent.get());
 }
 
 /** Apply the look now and whenever a choice or the system changes. */

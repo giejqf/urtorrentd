@@ -22,7 +22,7 @@ export function ConnectionBanner() {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const down = () => {
     const c = live.connection();
-    return live.ready() && (c === "reconnecting" || c === "stopped");
+    return c === "reconnecting" || c === "stopped";
   };
   createEffect(
     on(down, (d) => {
@@ -48,9 +48,20 @@ export function ConnectionBanner() {
             ? "The daemon cannot be reached"
             : "Reconnecting to the daemon…"}
         </span>
-        <span class="text-muted-foreground">
-          What is shown is as of {since()}; it updates again once the daemon answers.
-        </span>
+        <Show
+          when={since()}
+          fallback={
+            <span class="text-muted-foreground">
+              Waiting for the event stream; data appears once the daemon answers.
+            </span>
+          }
+        >
+          {(at) => (
+            <span class="text-muted-foreground">
+              What is shown is as of {at()}; it updates again once the daemon answers.
+            </span>
+          )}
+        </Show>
         <span class="flex-1" />
         <Button variant="outline" size="sm" class="h-7" onClick={() => live.reconnect()}>
           Try now

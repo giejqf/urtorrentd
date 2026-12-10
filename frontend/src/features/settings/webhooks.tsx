@@ -665,6 +665,8 @@ export default function Webhooks() {
   }));
   const refresh = () => void client.invalidateQueries({ queryKey: HOOKS });
   const list = createMemo(() => hooks.data ?? []);
+  const byId = createMemo(() => new Map(list().map((h) => [h.id, h])));
+  const ids = createMemo(() => list().map((h) => h.id));
   const toggle = async (h: Webhook, enabled: boolean) => {
     try {
       await unwrap(
@@ -692,79 +694,91 @@ export default function Webhooks() {
         class="flex flex-col overflow-hidden rounded-tile border border-divider bg-card"
       >
         <Show
-          when={list().length > 0}
+          when={ids().length > 0}
           fallback={
-            <p class="m-0 px-4 py-3 text-sm text-subtle">
-              {hooks.isLoading ? "Reading…" : "No webhook yet."}
+            <p class={cn("m-0 px-4 py-3 text-sm", hooks.isError ? "text-danger" : "text-subtle")}>
+              {hooks.isLoading
+                ? "Reading…"
+                : hooks.isError
+                  ? "Webhooks could not be loaded."
+                  : "No webhook yet."}
             </p>
           }
         >
-          <For each={list()}>
-            {(h) => {
-              const expanded = () => open() === h.id;
-              const hs = () => health(h);
-              return (
-                <div>
-                  <div
-                    class={cn(
-                      "grid grid-cols-[34px_minmax(0,1fr)_auto_16px] items-center gap-3 border-b border-accent px-4 py-3",
-                      expanded() && "bg-muted",
-                    )}
-                  >
-                    <Switch
-                      class="flex items-center"
-                      checked={h.enabled}
-                      onChange={(v) => void toggle(h, v)}
-                    >
-                      <SwitchLabel class="sr-only">{webhookName(h)} enabled</SwitchLabel>
-                      <SwitchControl />
-                    </Switch>
-                    <button
-                      type="button"
-                      class="col-span-3 grid min-w-0 grid-cols-[minmax(0,1fr)_auto_16px] items-center gap-3 text-left"
-                      aria-expanded={expanded()}
-                      onClick={() => setOpen(expanded() ? null : h.id)}
-                    >
-                      <span class="flex min-w-0 flex-col gap-1">
-                        <span class="flex min-w-0 items-center gap-2">
-                          <span class="truncate font-medium">{webhookName(h)}</span>
-                          <Show when={h.has_secret}>
-                            <Tag>signed</Tag>
-                          </Show>
-                          <Tag>{h.events.length > 0 ? h.events.join(", ") : "all events"}</Tag>
-                        </span>
-                        <span class="truncate mono text-sm text-subtle">{shownUrl(h.url)}</span>
-                      </span>
-                      <span class="flex flex-col items-end gap-1">
-                        <span class="flex items-center gap-1.5 text-xs text-muted-foreground">
-                          <StatusDot class={TONES[hs().tone]} />
-                          {hs().label}
-                        </span>
-                        <span class="mono text-sm text-subtle">
-                          {lastLine(h, Date.now() / 1000)}
-                        </span>
-                      </span>
-                      <ChevronDown
+          <For each={ids()}>
+            {(id) => (
+              <Show when={byId().get(id)}>
+                {(h) => {
+                  const expanded = () => open() === id;
+                  const hs = () => health(h());
+                  return (
+                    <div>
+                      <div
                         class={cn(
-                          "size-4 text-subtle transition-transform",
-                          expanded() && "rotate-180",
+                          "grid grid-cols-[34px_minmax(0,1fr)_auto_16px] items-center gap-3 border-b border-accent px-4 py-3",
+                          expanded() && "bg-muted",
                         )}
-                      />
-                    </button>
-                  </div>
-                  <Show when={expanded()}>
-                    <HookPanel
-                      hook={h}
-                      onChanged={refresh}
-                      onDeleted={() => {
-                        setOpen(null);
-                        refresh();
-                      }}
-                    />
-                  </Show>
-                </div>
-              );
-            }}
+                      >
+                        <Switch
+                          class="flex items-center"
+                          checked={h().enabled}
+                          onChange={(v) => void toggle(h(), v)}
+                        >
+                          <SwitchLabel class="sr-only">{webhookName(h())} enabled</SwitchLabel>
+                          <SwitchControl />
+                        </Switch>
+                        <button
+                          type="button"
+                          class="col-span-3 grid min-w-0 grid-cols-[minmax(0,1fr)_auto_16px] items-center gap-3 text-left"
+                          aria-expanded={expanded()}
+                          onClick={() => setOpen(expanded() ? null : id)}
+                        >
+                          <span class="flex min-w-0 flex-col gap-1">
+                            <span class="flex min-w-0 items-center gap-2">
+                              <span class="truncate font-medium">{webhookName(h())}</span>
+                              <Show when={h().has_secret}>
+                                <Tag>signed</Tag>
+                              </Show>
+                              <Tag>
+                                {h().events.length > 0 ? h().events.join(", ") : "all events"}
+                              </Tag>
+                            </span>
+                            <span class="truncate mono text-sm text-subtle">
+                              {shownUrl(h().url)}
+                            </span>
+                          </span>
+                          <span class="flex flex-col items-end gap-1">
+                            <span class="flex items-center gap-1.5 text-xs text-muted-foreground">
+                              <StatusDot class={TONES[hs().tone]} />
+                              {hs().label}
+                            </span>
+                            <span class="mono text-sm text-subtle">
+                              {lastLine(h(), Date.now() / 1000)}
+                            </span>
+                          </span>
+                          <ChevronDown
+                            class={cn(
+                              "size-4 text-subtle transition-transform",
+                              expanded() && "rotate-180",
+                            )}
+                          />
+                        </button>
+                      </div>
+                      <Show when={expanded()}>
+                        <HookPanel
+                          hook={h()}
+                          onChanged={refresh}
+                          onDeleted={() => {
+                            setOpen(null);
+                            refresh();
+                          }}
+                        />
+                      </Show>
+                    </div>
+                  );
+                }}
+              </Show>
+            )}
           </For>
         </Show>
       </section>

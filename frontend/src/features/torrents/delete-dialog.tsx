@@ -20,7 +20,7 @@ import { Button } from "~/components/ui/button";
 import { Checkbox, CheckboxLabel } from "~/components/ui/checkbox";
 import { KEEP } from "~/features/stats/idle-view";
 import { useLive } from "~/features/shell/live";
-import { formatBytes, formatCount, formatRatio } from "~/lib/format";
+import { dash, formatBytes, formatCount, formatRatio } from "~/lib/format";
 import { stateLook, toneBg } from "~/lib/torrent";
 import { cn } from "~/lib/utils";
 
@@ -100,7 +100,7 @@ export function DeleteDialog(props: {
                   <StatusDot class={toneBg[stateLook(t).tone]} small />
                   <span class="min-w-0 flex-1 truncate">{t.name}</span>
                   <span class="flex-none mono text-xs text-subtle">
-                    {formatBytes(t.size)} · ratio {formatRatio(t.ratio)}
+                    {t.has_metadata ? formatBytes(t.size) : dash} · ratio {formatRatio(t.ratio)}
                     <Show when={t.tags.includes(KEEP)}>
                       {" · "}
                       <span class="text-warn">tag {KEEP}</span>

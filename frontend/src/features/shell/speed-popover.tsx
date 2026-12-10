@@ -34,32 +34,43 @@ export function SpeedPopover(props: { children: JSX.Element; class?: string; lab
   }));
   const [down, setDown] = createSignal("");
   const [up, setUp] = createSignal("");
-  // Each opening starts from the settings as they are.
+  let seeded = false;
+  const saving: Partial<Record<Which, boolean>> = {};
+  // Seed once each time the popover opens, without clobbering sibling edits.
   createEffect(
     on(
       () => [open(), settings.data] as const,
       ([o, s]) => {
-        if (!o || !s) return;
+        if (!o) {
+          seeded = false;
+          return;
+        }
+        if (!s || seeded) return;
+        seeded = true;
         setDown(kbText(s.download_limit));
         setUp(kbText(s.upload_limit));
       },
     ),
   );
   const save = async (which: Which, text: string) => {
+    if (saving[which]) return;
     const bytes = parseKb(text);
     if (bytes === undefined) {
       toast.error("A limit is a number of kB/s, or empty for none.");
       return;
     }
     if (settings.data && settings.data[which] === bytes) return;
+    saving[which] = true;
     try {
-      await unwrap(api.PATCH("/api/v1/settings", { body: { [which]: bytes } }));
-      void client.invalidateQueries({ queryKey: keys.settings() });
+      const next = await unwrap(api.PATCH("/api/v1/settings", { body: { [which]: bytes } }));
+      client.setQueryData(keys.settings(), next);
       toast.success(
         `${which === "download_limit" ? "Download" : "Upload"} limit ${formatLimit(bytes)}`,
       );
     } catch (e) {
       toast.error(e instanceof ApiError ? e.message : "The limit was not saved.");
+    } finally {
+      saving[which] = false;
     }
   };
   const alt = () => live.state.transfer?.alt_speed_enabled ?? false;

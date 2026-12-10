@@ -152,7 +152,7 @@ async function saveChange(hash: string, c: OptionsChange): Promise<void> {
       await unwrap(api.POST("/api/v1/torrents/location", { body: { hashes, path: c.location } })),
     );
   }
-  if (c.downloadPath) {
+  if (c.downloadPath && c.autoManagement !== true) {
     applied(
       await unwrap(
         api.POST("/api/v1/torrents/download-path", {
@@ -371,7 +371,7 @@ export function OptionsTab(props: { torrent: TorrentSummary; form: OptionsForm }
                 value={d()[field]}
                 unit={unit}
                 placeholder={empty}
-                inputMode="numeric"
+                inputMode={unit ? "decimal" : "numeric"}
                 changed={f().changed(field)}
                 invalid={f().fieldError(field) !== undefined}
                 onInput={(v) => f().set(field, v)}
@@ -563,7 +563,8 @@ export function OptionsTab(props: { torrent: TorrentSummary; form: OptionsForm }
               class="h-[30px] w-[240px]"
               align="left"
               inputMode="text"
-              value={d().download_path}
+              value={d().auto_management ? (props.torrent.download_path ?? "") : d().download_path}
+              disabled={d().auto_management}
               placeholder="none: in the save path"
               changed={f().changed("download_path")}
               invalid={f().fieldError("download_path") !== undefined}
@@ -573,6 +574,7 @@ export function OptionsTab(props: { torrent: TorrentSummary; form: OptionsForm }
                   inline
                   what="download path"
                   value={d().download_path}
+                  disabled={d().auto_management}
                   onPick={(p) => f().set("download_path", p)}
                 />
               }

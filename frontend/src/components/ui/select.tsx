@@ -63,7 +63,11 @@ const SelectContent = <T extends ValidComponent = "div">(
   return (
     <SelectPrimitive.Portal>
       <SelectPrimitive.Content
-        class={cn(menuContent, "max-h-72 overflow-y-auto", local.class)}
+        class={cn(
+          menuContent,
+          "max-h-72 origin-[var(--kb-select-content-transform-origin)] overflow-y-auto",
+          local.class,
+        )}
         {...others}
       >
         <SelectPrimitive.Listbox class="m-0 p-0 outline-none" />

@@ -30,7 +30,7 @@ import { Switch, SwitchControl, SwitchLabel } from "~/components/ui/switch";
 import { UnitInput } from "~/features/settings/controls";
 import { kbText, parseKb } from "~/features/settings/speed-form";
 import { useLive } from "~/features/shell/live";
-import { formatBytes, formatCount, formatRate, formatRatio } from "~/lib/format";
+import { dash, formatBytes, formatCount, formatRate, formatRatio } from "~/lib/format";
 import { categoryTone, stateLook, toneBg } from "~/lib/torrent";
 import { cn } from "~/lib/utils";
 
@@ -313,7 +313,10 @@ export function BulkPanel(props: {
       aria-label={`${formatCount(b().count)} torrents selected`}
       class={cn("flex min-h-0 flex-col bg-card", props.class)}
     >
-      <div class="flex h-12 flex-none items-center gap-1 border-b border-divider pr-3 pl-4">
+      <div
+        data-sheet-header=""
+        class="flex h-12 flex-none items-center gap-1 border-b border-divider pr-3 pl-4"
+      >
         <span class="text-sm text-subtle">{formatCount(b().count)} torrents selected</span>
         <span class="flex-1" />
         <Show when={props.shown > b().count}>
@@ -342,7 +345,9 @@ export function BulkPanel(props: {
                 <li class="flex h-[26px] items-center gap-2 text-sm">
                   <StatusDot class={toneBg[stateLook(t).tone]} />
                   <span class="min-w-0 flex-1 truncate">{t.name}</span>
-                  <span class="flex-none mono text-xs text-subtle">{formatBytes(t.size)}</span>
+                  <span class="flex-none mono text-xs text-subtle">
+                    {t.has_metadata ? formatBytes(t.size) : dash}
+                  </span>
                 </li>
               )}
             </For>
@@ -525,7 +530,7 @@ export function BulkPanel(props: {
                 value={limit()}
                 unit="kB/s"
                 placeholder={b().uploadLimit === undefined ? "mixed" : "∞"}
-                inputMode="numeric"
+                inputMode="decimal"
                 invalid={parseKb(limit()) === undefined}
                 onInput={setLimit}
               />

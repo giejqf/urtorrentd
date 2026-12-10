@@ -319,6 +319,11 @@ export default function Rss() {
             </span>
           }
         >
+          <Show when={!wide() && rule()}>
+            <Button variant="outline" size="sm" onClick={() => setParams({ edit: "1" })}>
+              Edit rule
+            </Button>
+          </Show>
           <Button variant="outline" size="sm" disabled={inScope().length === 0} onClick={refresh}>
             <RefreshCw />
             Refresh
@@ -375,11 +380,13 @@ export default function Rss() {
           empty={
             articles.isLoading || (scope().kind === "rule" && matches.isLoading)
               ? "Reading…"
-              : feedList().length === 0
-                ? "No feed yet: add one from the sidebar."
-                : scope().kind === "rule"
-                  ? "Its filters take nothing from its feeds now."
-                  : "No article here."
+              : articles.isError || (scope().kind === "rule" && matches.isError)
+                ? "RSS articles could not be loaded."
+                : feedList().length === 0
+                  ? "No feed yet: add one from the sidebar."
+                  : scope().kind === "rule"
+                    ? "Its filters take nothing from its feeds now."
+                    : "No article here."
           }
         />
       </main>
@@ -389,12 +396,9 @@ export default function Rss() {
         </aside>
       </Show>
       <Sheet
-        open={!wide() && (selected() !== null || rule() !== undefined)}
+        open={!wide() && selected() !== null}
         onOpenChange={(o) => {
-          if (!o) {
-            if (selected() !== null) setSelected(null);
-            else setParams({ rule: undefined });
-          }
+          if (!o) setSelected(null);
         }}
       >
         <SheetContent position="right" class="w-full max-w-[420px] p-0">

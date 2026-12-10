@@ -80,11 +80,16 @@ export function createSettingsForm<D extends object, F extends keyof D & string>
   const [busy, setBusy] = createSignal(false);
   const [saveError, setSaveError] = createSignal<string | null>(null);
 
-  // A save (or another client) brings new settings: start over from them.
+  const diff = createMemo(() => diffOf(saved(), draft));
+  const firstError = () => Object.values<string | undefined>(diff().errors)[0] ?? null;
+  const dirty = () => diff().changed.size > 0;
+
+  // A background refresh updates a clean draft, but never wipes unsaved edits.
   createEffect(
     on(
       saved,
-      (s) =>
+      (s) => {
+        if (untrack(dirty)) return;
         setDraft(
           reconcile(
             draftOf(
@@ -92,14 +97,11 @@ export function createSettingsForm<D extends object, F extends keyof D & string>
               untrack(() => draft),
             ),
           ),
-        ),
+        );
+      },
       { defer: true },
     ),
   );
-
-  const diff = createMemo(() => diffOf(saved(), draft));
-  const firstError = () => Object.values<string | undefined>(diff().errors)[0] ?? null;
-  const dirty = () => diff().changed.size > 0;
 
   const save = async () => {
     if (busy() || !dirty() || firstError()) return;
@@ -107,6 +109,14 @@ export function createSettingsForm<D extends object, F extends keyof D & string>
     try {
       const next = await unwrap(api.PATCH("/api/v1/settings", { body: diff().patch }));
       client.setQueryData(keys.settings(), next);
+      setDraft(
+        reconcile(
+          draftOf(
+            next,
+            untrack(() => draft),
+          ),
+        ),
+      );
       void client.invalidateQueries({ queryKey: keys.app() });
       toast.success("Saved");
     } catch (e) {
@@ -116,9 +126,14 @@ export function createSettingsForm<D extends object, F extends keyof D & string>
     }
   };
 
+  const setDraftClearing = ((...args: unknown[]) => {
+    setSaveError(null);
+    return (setDraft as (...a: unknown[]) => unknown)(...args);
+  }) as SetStoreFunction<D>;
+
   return {
     draft,
-    setDraft,
+    setDraft: setDraftClearing,
     set: (field, value) => {
       setSaveError(null);
       // A store setter keyed by a generic field needs the widened form.

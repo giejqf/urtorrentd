@@ -34,7 +34,7 @@ export function SettingsNav(props: { class?: string; onNavigate?: () => void }) 
   const restart = () => (app.data?.restart_required.length ?? 0) > 0;
   return (
     <aside class={cn("min-h-0 flex-col bg-sidebar", props.class)} aria-label="Settings">
-      <div class="flex h-12 flex-none items-center gap-2 px-3">
+      <div data-sheet-header="" class="flex h-12 flex-none items-center gap-2 px-3">
         <LogoMark />
         <InstanceMenu />
         <div class="flex-1" />

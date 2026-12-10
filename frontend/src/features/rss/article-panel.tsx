@@ -74,13 +74,26 @@ export function ArticlePanel(props: {
   const a = () => props.article;
   const text = () => (a().description ? htmlText(a().description ?? "") : "");
   const source = () => a().torrent_url ?? a().link;
+  const pageLink = () => {
+    const raw = a().link;
+    if (!raw) return null;
+    try {
+      const u = new URL(raw);
+      return u.protocol === "http:" || u.protocol === "https:" ? raw : null;
+    } catch {
+      return null;
+    }
+  };
   return (
     <div class="flex h-full min-h-0 flex-col bg-card">
-      <div class="flex h-12 flex-none items-center gap-1 border-b border-divider pr-3 pl-4">
+      <div
+        data-sheet-header=""
+        class="flex h-12 flex-none items-center gap-1 border-b border-divider pr-3 pl-4"
+      >
         <span class="min-w-0 flex-1 truncate text-sm text-subtle">
           {props.feed ? feedName(props.feed) : "A feed"} <span aria-hidden="true">›</span> article
         </span>
-        <Show when={a().link}>
+        <Show when={pageLink()}>
           {(link) => (
             <Button
               as="a"

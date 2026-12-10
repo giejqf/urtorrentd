@@ -424,9 +424,26 @@ function NewKeyDialog(props: {
     }
   };
   return (
-    <Dialog open={props.apiKey !== null} onOpenChange={(o) => !o && props.onClose()}>
-      <DialogContent class="max-w-[540px] gap-0 p-0">
-        <div class="flex flex-col gap-0.5 px-5 pt-[18px] pr-12">
+    <Dialog
+      open={props.apiKey !== null}
+      onOpenChange={(o) => {
+        if (!o && copied()) props.onClose();
+      }}
+    >
+      <DialogContent
+        noClose
+        class="max-w-[540px] gap-0 p-0"
+        onEscapeKeyDown={(e) => {
+          if (!copied()) e.preventDefault();
+        }}
+        onPointerDownOutside={(e) => {
+          if (!copied()) e.preventDefault();
+        }}
+        onInteractOutside={(e) => {
+          if (!copied()) e.preventDefault();
+        }}
+      >
+        <div class="flex flex-col gap-0.5 px-5 pt-[18px]">
           <DialogTitle>Your new API key</DialogTitle>
           <DialogDescription class="text-sm text-subtle">
             Shown once.{props.replaced ? " The old key stopped working just now." : ""}
@@ -680,19 +697,22 @@ function CookieJar() {
     }
   };
   const add = async () => {
+    if (!jar.data) return;
     const c = parseCookie(text().trim(), now());
     if (typeof c === "string") {
       setProblem(c);
       return;
     }
-    const rest = (jar.data ?? []).filter((x) => !sameCookie(x, c));
+    const rest = jar.data.filter((x) => !sameCookie(x, c));
     if (await store([...rest, c], `Cookie ${c.name} stored`)) setText("");
   };
-  const remove = (c: Cookie) =>
+  const remove = (c: Cookie) => {
+    if (!jar.data) return;
     void store(
-      (jar.data ?? []).filter((x) => !sameCookie(x, c)),
+      jar.data.filter((x) => !sameCookie(x, c)),
       `Cookie ${c.name} removed`,
     );
+  };
   return (
     <SettingsGroup
       title="Cookie jar"
@@ -701,8 +721,17 @@ function CookieJar() {
       <Show
         when={(jar.data ?? []).length > 0}
         fallback={
-          <p class="m-0 border-b border-accent px-4 py-3 text-sm text-subtle">
-            {jar.isLoading ? "Reading…" : "No cookie. Private trackers that want one say so."}
+          <p
+            class={cn(
+              "m-0 border-b border-accent px-4 py-3 text-sm",
+              jar.isError ? "text-danger" : "text-subtle",
+            )}
+          >
+            {jar.isLoading
+              ? "Reading…"
+              : jar.isError
+                ? "The cookie jar could not be read."
+                : "No cookie. Private trackers that want one say so."}
           </p>
         }
       >
@@ -759,6 +788,7 @@ function CookieJar() {
             class={field}
             placeholder="name=value; Domain=tracker.example; Path=/; Expires=…"
             value={text()}
+            disabled={jar.data === undefined}
             spellcheck={false}
             autocomplete="off"
             aria-invalid={problem() ? "true" : undefined}
@@ -767,7 +797,11 @@ function CookieJar() {
               setProblem(null);
             }}
           />
-          <Button variant="outline" type="submit" disabled={text().trim() === ""}>
+          <Button
+            variant="outline"
+            type="submit"
+            disabled={jar.data === undefined || text().trim() === ""}
+          >
             Add
           </Button>
         </div>
@@ -882,7 +916,12 @@ function SecurityForm(props: { saved: Schemas["Settings"] }) {
             <span class="max-w-[200px] truncate rounded-md border border-border bg-background px-2.5 py-1.5 mono text-sm">
               {account.data?.username ?? "…"}
             </span>
-            <Button variant="outline" size="sm" onClick={() => setChanging(true)}>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={account.data === undefined}
+              onClick={() => setChanging(true)}
+            >
               Change password
             </Button>
           </div>
@@ -901,6 +940,7 @@ function SecurityForm(props: { saved: Schemas["Settings"] }) {
               <Button
                 variant="outline"
                 size="sm"
+                disabled={account.data === undefined}
                 onClick={() => (apiKey() ? setAsking("rotate") : void rotate())}
               >
                 {apiKey() ? "Regenerate" : "Create"}

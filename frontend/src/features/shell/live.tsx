@@ -4,6 +4,7 @@
 // The live store for the signed-in app (AGENTS.md 4.3): one event stream
 // per session, feeding torrents, categories, tags and the transfer state.
 
+import { useNavigate } from "@solidjs/router";
 import {
   type Accessor,
   createContext,
@@ -45,6 +46,7 @@ const LiveContext = createContext<Live>();
 
 export const LiveProvider: ParentComponent = (props) => {
   const auth = useAuth();
+  const navigate = useNavigate();
   const [state, setState] = createStore<LiveState>(emptyLive());
   const [connection, setConnection] = createSignal<Connection>("connecting");
   const [updatedAt, setUpdatedAt] = createSignal<number | null>(null);
@@ -53,7 +55,7 @@ export const LiveProvider: ParentComponent = (props) => {
       const done = finishedIn(state.torrents, u);
       applySync(setState, u);
       setUpdatedAt(Date.now());
-      notifyFinished(done);
+      notifyFinished(done, (hash) => navigate(`/torrents/${hash}`));
     },
     onConnection: (c) => {
       setConnection(c);

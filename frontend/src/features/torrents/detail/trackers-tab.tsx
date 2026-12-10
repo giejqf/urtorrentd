@@ -150,6 +150,8 @@ export function TrackersTab(props: { torrent: TorrentSummary }) {
     enabled: !props.torrent.private,
   }));
   const list = () => trackers.data?.trackers ?? [];
+  const byUrl = createMemo(() => new Map(list().map((t) => [t.url, t])));
+  const urls = createMemo(() => list().map((t) => t.url));
   const offered = createMemo(() =>
     props.torrent.private
       ? []
@@ -214,182 +216,196 @@ export function TrackersTab(props: { torrent: TorrentSummary }) {
       <div class="flex min-h-0 flex-1 flex-col gap-2.5 overflow-auto pt-1">
         <section aria-label="Trackers" class="flex flex-col gap-2">
           <SectionHead title={`Trackers · ${formatCount(list().length)}`}>
-            <Button
-              variant="outline"
-              size="xs"
-              disabled={list().length === 0}
-              onClick={() => void actions.reannounce([hash()]).then(refresh)}
-            >
-              Reannounce all
-            </Button>
+            <div class="flex items-center gap-1.5">
+              <Show when={props.torrent.private}>
+                <Badge>Private</Badge>
+              </Show>
+              <Button
+                variant="outline"
+                size="xs"
+                disabled={list().length === 0}
+                onClick={() => void actions.reannounce([hash()]).then(refresh)}
+              >
+                Reannounce all
+              </Button>
+            </div>
           </SectionHead>
           <Show when={trackers.isPending}>
             <div class="h-16 animate-pulse rounded-lg bg-muted" />
           </Show>
+          <Show when={trackers.isError}>
+            <p class="m-0 text-sm text-danger">Trackers could not be loaded.</p>
+          </Show>
           <ul class="m-0 flex list-none flex-col gap-2 p-0">
-            <For each={list()}>
-              {(t) => {
-                const line = () => trackerLine(t);
-                return (
-                  <li
-                    class="flex flex-col gap-1.5 rounded-lg border border-divider bg-background px-3 py-2.5"
-                    aria-label={trackerHost(t.url) ?? "tracker"}
-                  >
-                    <Show
-                      when={editing() === t.url}
-                      fallback={
-                        <>
-                          <div class="flex min-w-0 items-center gap-2">
-                            <StatusDot class={trackerTone(t.status)} small />
-                            <span class="min-w-0 flex-1 truncate mono text-sm">
-                              {trackerHost(t.url) ?? "?"}
-                            </span>
-                            <Show when={trackerScheme(t.url)}>
-                              {(s) => <Badge class="uppercase">{s()}</Badge>}
-                            </Show>
-                            <Badge>tier {t.tier}</Badge>
-                          </div>
-                          <div class="flex items-center justify-between gap-2 text-xs">
-                            <span
-                              class={cn(
-                                "min-w-0 truncate",
-                                line().tone === "danger"
-                                  ? "text-danger"
-                                  : line().tone === "ok"
-                                    ? "text-muted-foreground"
-                                    : "text-subtle",
-                              )}
-                              title={line().text}
-                            >
-                              {line().text}
-                            </span>
-                            <span class="flex-none mono text-subtle">
-                              <Show when={t.next_announce_in !== null && !t.updating}>
-                                next in {formatDuration(t.next_announce_in ?? 0)}
-                              </Show>
-                            </span>
-                          </div>
-                          <div class="flex gap-1.5">
-                            <Button
-                              variant="outline"
-                              size="xs"
-                              class="h-[22px]"
-                              onClick={() =>
-                                void call("Reannounce", (h) =>
-                                  unwrap(
-                                    api.POST("/api/v1/torrents/{hash}/trackers/reannounce", {
-                                      ...path(h),
-                                      body: { urls: [t.url] },
-                                    }),
-                                  ),
-                                )
-                              }
-                            >
-                              Reannounce
-                            </Button>
-                            <Button
-                              variant="outline"
-                              size="xs"
-                              class="h-[22px]"
-                              onClick={() => setEditing(t.url)}
-                            >
-                              Edit URL
-                            </Button>
-                            <Button
-                              variant="outline"
-                              size="xs"
-                              class="h-[22px] text-muted-foreground"
-                              onClick={() => setRemoving(t)}
-                            >
-                              Remove
-                            </Button>
-                            <span class="flex-1" />
-                            <Show when={t.endpoints.length > 0}>
-                              <Button
-                                variant="ghost"
-                                size="xs"
-                                class="h-[22px] text-subtle"
-                                aria-expanded={opened().has(t.url)}
-                                onClick={() => toggleOpened(t.url)}
-                              >
-                                {formatCount(t.endpoints.length)}{" "}
-                                {t.endpoints.length === 1 ? "endpoint" : "endpoints"}
-                                <ChevronDown
+            <For each={urls()}>
+              {(url) => (
+                <Show when={byUrl().get(url)}>
+                  {(t) => {
+                    const line = () => trackerLine(t());
+                    return (
+                      <li
+                        class="flex flex-col gap-1.5 rounded-lg border border-divider bg-background px-3 py-2.5"
+                        aria-label={trackerHost(url) ?? "tracker"}
+                      >
+                        <Show
+                          when={editing() === url}
+                          fallback={
+                            <>
+                              <div class="flex min-w-0 items-center gap-2">
+                                <StatusDot class={trackerTone(t().status)} small />
+                                <span class="min-w-0 flex-1 truncate mono text-sm">
+                                  {trackerHost(url) ?? "?"}
+                                </span>
+                                <Show when={trackerScheme(url)}>
+                                  {(s) => <Badge class="uppercase">{s()}</Badge>}
+                                </Show>
+                                <Badge>tier {t().tier}</Badge>
+                              </div>
+                              <div class="flex items-center justify-between gap-2 text-xs">
+                                <span
                                   class={cn(
-                                    "size-3 transition-transform",
-                                    opened().has(t.url) && "rotate-180",
+                                    "min-w-0 truncate",
+                                    line().tone === "danger"
+                                      ? "text-danger"
+                                      : line().tone === "ok"
+                                        ? "text-muted-foreground"
+                                        : "text-subtle",
                                   )}
-                                />
-                              </Button>
-                            </Show>
-                          </div>
-                          <Show when={opened().has(t.url)}>
-                            <ul
-                              class="m-0 flex list-none flex-col gap-1 border-t border-divider p-0 pt-1.5"
-                              aria-label={`Endpoints of ${trackerHost(t.url) ?? "the tracker"}`}
-                            >
-                              <For each={t.endpoints}>
-                                {(e) => {
-                                  const el = () => endpointLine(e);
-                                  return (
-                                    <li class="grid grid-cols-[8px_minmax(0,1fr)_auto] items-center gap-2 text-xs">
-                                      <StatusDot
-                                        class={
-                                          el().tone === "ok"
-                                            ? "bg-online"
-                                            : el().tone === "danger"
-                                              ? "bg-danger"
-                                              : "bg-faint"
-                                        }
-                                        small
-                                      />
-                                      <span class="flex min-w-0 flex-col">
-                                        <span class="truncate mono">from {e.local}</span>
-                                        <span
-                                          class={cn(
-                                            "truncate",
-                                            el().tone === "danger" ? "text-danger" : "text-subtle",
-                                          )}
-                                          title={el().text}
-                                        >
-                                          {el().text}
-                                        </span>
-                                      </span>
-                                      <span class="mono text-subtle">
-                                        <Show when={e.next_announce_in !== null && !e.updating}>
-                                          next in {formatDuration(e.next_announce_in ?? 0)}
-                                        </Show>
-                                      </span>
-                                    </li>
-                                  );
-                                }}
-                              </For>
-                            </ul>
-                          </Show>
-                        </>
-                      }
-                    >
-                      <UrlEditor
-                        label={`URL of ${trackerHost(t.url) ?? "the tracker"}`}
-                        initial={t.url}
-                        action="Save"
-                        problem={trackerUrlProblem}
-                        onCancel={() => setEditing(null)}
-                        onSave={(url) =>
-                          call("Edit tracker", (h) =>
-                            unwrap(
-                              api.POST("/api/v1/torrents/{hash}/trackers/edit", {
-                                ...path(h),
-                                body: { url: t.url, new_url: url },
-                              }),
-                            ),
-                          )
-                        }
-                      />
-                    </Show>
-                  </li>
-                );
-              }}
+                                  title={line().text}
+                                >
+                                  {line().text}
+                                </span>
+                                <span class="flex-none mono text-subtle">
+                                  <Show when={t().next_announce_in !== null && !t().updating}>
+                                    next in {formatDuration(t().next_announce_in ?? 0)}
+                                  </Show>
+                                </span>
+                              </div>
+                              <div class="flex gap-1.5">
+                                <Button
+                                  variant="outline"
+                                  size="xs"
+                                  class="h-[22px]"
+                                  onClick={() =>
+                                    void call("Reannounce", (h) =>
+                                      unwrap(
+                                        api.POST("/api/v1/torrents/{hash}/trackers/reannounce", {
+                                          ...path(h),
+                                          body: { urls: [url] },
+                                        }),
+                                      ),
+                                    )
+                                  }
+                                >
+                                  Reannounce
+                                </Button>
+                                <Button
+                                  variant="outline"
+                                  size="xs"
+                                  class="h-[22px]"
+                                  onClick={() => setEditing(url)}
+                                >
+                                  Edit URL
+                                </Button>
+                                <Button
+                                  variant="outline"
+                                  size="xs"
+                                  class="h-[22px] text-muted-foreground"
+                                  onClick={() => setRemoving(t())}
+                                >
+                                  Remove
+                                </Button>
+                                <span class="flex-1" />
+                                <Show when={t().endpoints.length > 0}>
+                                  <Button
+                                    variant="ghost"
+                                    size="xs"
+                                    class="h-[22px] text-subtle"
+                                    aria-expanded={opened().has(url)}
+                                    onClick={() => toggleOpened(url)}
+                                  >
+                                    {formatCount(t().endpoints.length)}{" "}
+                                    {t().endpoints.length === 1 ? "endpoint" : "endpoints"}
+                                    <ChevronDown
+                                      class={cn(
+                                        "size-3 transition-transform",
+                                        opened().has(url) && "rotate-180",
+                                      )}
+                                    />
+                                  </Button>
+                                </Show>
+                              </div>
+                              <Show when={opened().has(url)}>
+                                <ul
+                                  class="m-0 flex list-none flex-col gap-1 border-t border-divider p-0 pt-1.5"
+                                  aria-label={`Endpoints of ${trackerHost(url) ?? "the tracker"}`}
+                                >
+                                  <For each={t().endpoints}>
+                                    {(e) => {
+                                      const el = () => endpointLine(e);
+                                      return (
+                                        <li class="grid grid-cols-[8px_minmax(0,1fr)_auto] items-center gap-2 text-xs">
+                                          <StatusDot
+                                            class={
+                                              el().tone === "ok"
+                                                ? "bg-online"
+                                                : el().tone === "danger"
+                                                  ? "bg-danger"
+                                                  : "bg-faint"
+                                            }
+                                            small
+                                          />
+                                          <span class="flex min-w-0 flex-col">
+                                            <span class="truncate mono">from {e.local}</span>
+                                            <span
+                                              class={cn(
+                                                "truncate",
+                                                el().tone === "danger"
+                                                  ? "text-danger"
+                                                  : "text-subtle",
+                                              )}
+                                              title={el().text}
+                                            >
+                                              {el().text}
+                                            </span>
+                                          </span>
+                                          <span class="mono text-subtle">
+                                            <Show when={e.next_announce_in !== null && !e.updating}>
+                                              next in {formatDuration(e.next_announce_in ?? 0)}
+                                            </Show>
+                                          </span>
+                                        </li>
+                                      );
+                                    }}
+                                  </For>
+                                </ul>
+                              </Show>
+                            </>
+                          }
+                        >
+                          <UrlEditor
+                            label={`URL of ${trackerHost(url) ?? "the tracker"}`}
+                            initial={url}
+                            action="Save"
+                            problem={trackerUrlProblem}
+                            onCancel={() => setEditing(null)}
+                            onSave={(nextUrl) =>
+                              call("Edit tracker", (h) =>
+                                unwrap(
+                                  api.POST("/api/v1/torrents/{hash}/trackers/edit", {
+                                    ...path(h),
+                                    body: { url, new_url: nextUrl },
+                                  }),
+                                ),
+                              )
+                            }
+                          />
+                        </Show>
+                      </li>
+                    );
+                  }}
+                </Show>
+              )}
             </For>
           </ul>
           <form

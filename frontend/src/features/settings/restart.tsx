@@ -6,7 +6,7 @@
 // place. Login sessions live in its memory, so the page signs in again.
 
 import { useQueryClient } from "@tanstack/solid-query";
-import { createSignal, Show } from "solid-js";
+import { createSignal, onCleanup, Show } from "solid-js";
 import { Portal } from "solid-js/web";
 import { toast } from "solid-sonner";
 
@@ -43,6 +43,10 @@ export function RestartBanner() {
   const client = useQueryClient();
   const [restarting, setRestarting] = createSignal(false);
   const pending = () => app.data?.restart_required ?? [];
+  let alive = true;
+  onCleanup(() => {
+    alive = false;
+  });
 
   const restart = async () => {
     setConfirm(false);
@@ -57,20 +61,24 @@ export function RestartBanner() {
     // Wait for the daemon to go and come back (a minute at most).
     const deadline = Date.now() + 60_000;
     let away = false;
-    while (Date.now() < deadline) {
+    while (alive && Date.now() < deadline) {
       await sleep(500);
+      if (!alive) return;
       const status = await fetch("/api/v1/auth/status").catch(() => null);
+      if (!alive) return;
       if (!status?.ok) {
         away = true;
         continue;
       }
       const a = await fetch("/api/v1/app").catch(() => null);
+      if (!alive) return;
       if (a?.status === 401) break; // back, and the session is gone
       if (a?.ok) {
         const info = (await a.json()) as { started_at: number; restart_required: string[] };
         if (away || info.started_at !== before || info.restart_required.length === 0) break;
       }
     }
+    if (!alive) return;
     setRestarting(false);
     await client.invalidateQueries({ queryKey: keys.app() });
     await client.invalidateQueries({ queryKey: keys.settings() });
@@ -123,9 +131,11 @@ export function RestartBanner() {
         <Portal>
           <div
             role="status"
-            class="fixed inset-0 z-[60] flex items-center justify-center bg-overlay text-base text-foreground"
+            class="fixed inset-0 z-[60] flex items-center justify-center bg-overlay p-4"
           >
-            Restarting the daemon…
+            <div class="rounded-card border border-border bg-card px-6 py-4 text-base text-card-foreground shadow-card">
+              Restarting the daemon…
+            </div>
           </div>
         </Portal>
       </Show>

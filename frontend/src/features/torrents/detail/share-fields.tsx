@@ -144,7 +144,7 @@ export function ShareFields(props: {
             id={`${props.id}-${field}`}
             label={`${label} limit`}
             class={field === "ratio" ? "h-[30px] w-16" : "h-[30px] w-[108px]"}
-            value={props.draft[field]}
+            value={props.draft[modeKey] === "limit" ? props.draft[field] : ""}
             placeholder={placeholder()}
             muted={props.draft[modeKey] !== "limit"}
             changed={props.changed?.(field)}

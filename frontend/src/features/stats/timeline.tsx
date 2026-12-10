@@ -128,7 +128,7 @@ export default function Timeline() {
         <Segmented
           label="Range"
           options={TIMELINE_PRESETS}
-          value={range().preset ?? "30d"}
+          value={range().preset}
           onChange={(v) =>
             setParams({ range: v === "30d" ? undefined : v, from: undefined, to: undefined })
           }
@@ -189,7 +189,8 @@ export default function Timeline() {
             <div class="flex min-h-0 flex-col gap-4">
               <Attention now={now()} />
               <Summary
-                events={inRange()}
+                events={scoped()}
+                count={inRange().length}
                 counts={counts()}
                 from={range().from}
                 to={range().to}
@@ -242,7 +243,8 @@ function Lanes(props: {
   const TOP = 22;
   const x = (t: number) =>
     NAME +
-    ((Math.min(Math.max(t, props.from), props.to) - props.from) / (props.to - props.from)) *
+    ((Math.min(Math.max(t, props.from), props.to) - props.from) /
+      Math.max(1, props.to - props.from)) *
       (width() - NAME - 12);
   const ticks = createMemo(() => {
     const span = props.to - props.from;
@@ -654,6 +656,7 @@ function Attention(props: { now: number }) {
 
 function Summary(props: {
   events: readonly Ev[];
+  count: number;
   counts: Record<Schemas["TimelineKind"], number>;
   from: number;
   to: number;
@@ -664,9 +667,7 @@ function Summary(props: {
   return (
     <Card
       title={props.words.charAt(0).toUpperCase() + props.words.slice(1)}
-      actions={
-        <span class="mono text-xs text-subtle">{formatCount(props.events.length)} events</span>
-      }
+      actions={<span class="mono text-xs text-subtle">{formatCount(props.count)} events</span>}
     >
       <ul class="m-0 flex list-none flex-col gap-0.5 p-0">
         <For each={KINDS}>

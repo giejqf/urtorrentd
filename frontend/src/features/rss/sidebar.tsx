@@ -113,11 +113,19 @@ export default function RssSidebar(props: { onNavigate?: () => void }) {
     } else if (p.kind === "rename") {
       const cut = p.path.lastIndexOf("/");
       const to = cut < 0 ? value : `${p.path.slice(0, cut)}/${value}`;
-      const done = await change(
-        unwrap(api.POST("/api/v1/rss/folders/move", { body: { from: p.path, to } })),
+      const ok = await change(
+        unwrap(api.POST("/api/v1/rss/folders/move", { body: { from: p.path, to } })).then(
+          () => true,
+        ),
         "The folder could not be renamed.",
       );
-      if (done !== undefined && scope().kind === "folder") go({ folder: to });
+      const cur = scope();
+      if (ok && cur.kind === "folder") {
+        if (cur.path === p.path) go({ folder: to });
+        else if (cur.path.startsWith(`${p.path}/`)) {
+          go({ folder: `${to}${cur.path.slice(p.path.length)}` });
+        }
+      }
     } else {
       if ((rules.data ?? []).some((r) => r.name === value)) {
         toast.error(`A rule named ${value} exists.`);
@@ -139,19 +147,30 @@ export default function RssSidebar(props: { onNavigate?: () => void }) {
     const r = removing();
     if (!r) return;
     if (r.kind === "feed") {
-      await change(
-        unwrap(api.DELETE("/api/v1/rss/feeds/{id}", { params: { path: { id: r.feed.id } } })),
+      const ok = await change(
+        unwrap(api.DELETE("/api/v1/rss/feeds/{id}", { params: { path: { id: r.feed.id } } })).then(
+          () => true,
+        ),
         "The feed could not be removed.",
         `${feedName(r.feed)} removed`,
       );
-      if (scope().kind === "feed") go({});
+      const cur = scope();
+      if (ok && cur.kind === "feed" && cur.id === r.feed.id) go({});
     } else {
-      await change(
-        unwrap(api.POST("/api/v1/rss/folders/remove", { body: { path: r.path } })),
+      const affected = new Set(feedsOfFolder(r.path));
+      const ok = await change(
+        unwrap(api.POST("/api/v1/rss/folders/remove", { body: { path: r.path } })).then(() => true),
         "The folder could not be removed.",
         `Folder ${r.path} removed`,
       );
-      if (scope().kind === "folder") go({});
+      const cur = scope();
+      if (
+        ok &&
+        ((cur.kind === "folder" && inFolder(cur.path, r.path)) ||
+          (cur.kind === "feed" && affected.has(cur.id)))
+      ) {
+        go({});
+      }
     }
   };
 
@@ -223,16 +242,20 @@ export default function RssSidebar(props: { onNavigate?: () => void }) {
                   menu={
                     <>
                       <DropdownMenuItem
-                        onSelect={() =>
-                          void change(refreshFeeds(feedsOfFolder(node.path)), "Not refreshed.")
-                        }
+                        disabled={feedsOfFolder(node.path).length === 0}
+                        onSelect={() => {
+                          const ids = feedsOfFolder(node.path);
+                          if (ids.length > 0) void change(refreshFeeds(ids), "Not refreshed.");
+                        }}
                       >
                         Refresh
                       </DropdownMenuItem>
                       <DropdownMenuItem
-                        onSelect={() =>
-                          void change(markFeedsRead(feedsOfFolder(node.path)), "Not marked.")
-                        }
+                        disabled={feedsOfFolder(node.path).length === 0}
+                        onSelect={() => {
+                          const ids = feedsOfFolder(node.path);
+                          if (ids.length > 0) void change(markFeedsRead(ids), "Not marked.");
+                        }}
                       >
                         Mark all read
                       </DropdownMenuItem>

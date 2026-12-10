@@ -27,7 +27,7 @@ const TooltipContent = <T extends ValidComponent = "div">(
     <TooltipPrimitive.Portal>
       <TooltipPrimitive.Content
         class={cn(
-          "z-50 origin-[var(--kb-popover-content-transform-origin)] animate-in overflow-hidden rounded-md border border-border bg-popover px-2 py-1 text-sm text-foreground-2 shadow-menu fade-in-0 zoom-in-95",
+          "z-50 origin-[var(--kb-tooltip-content-transform-origin)] animate-in overflow-hidden rounded-md border border-border bg-popover px-2 py-1 text-sm text-foreground-2 shadow-menu fade-in-0 zoom-in-95",
           local.class,
         )}
         {...others}

@@ -42,6 +42,7 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "~/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "~/components/ui/tooltip";
 import { useLive } from "~/features/shell/live";
+import { hideUrls } from "~/features/stats/trackers-view";
 import {
   dash,
   formatBytes,
@@ -258,7 +259,16 @@ function Trackers(props: { torrent: TorrentSummary }) {
           Reannounce
         </Button>
       </div>
-      <Show when={query.data} fallback={<div class="h-7 animate-pulse rounded-md bg-muted" />}>
+      <Show
+        when={query.data}
+        fallback={
+          query.isError ? (
+            <p class="m-0 text-sm text-danger">Trackers could not be loaded.</p>
+          ) : (
+            <div class="h-7 animate-pulse rounded-md bg-muted" />
+          )
+        }
+      >
         {(d) => (
           <ul class="m-0 flex list-none flex-col p-0">
             <For each={d().trackers}>
@@ -268,7 +278,7 @@ function Trackers(props: { torrent: TorrentSummary }) {
                   <span class="flex min-w-0 flex-col">
                     <span class="truncate mono text-xs">{trackerHost(t.url) ?? "?"}</span>
                     <Show when={t.status === "not_working" && t.message}>
-                      <span class="truncate text-xs text-danger">{t.message}</span>
+                      <span class="truncate text-xs text-danger">{hideUrls(t.message ?? "")}</span>
                     </Show>
                   </span>
                   <span class="text-right mono text-xs text-muted-foreground">
@@ -691,7 +701,10 @@ export function DetailPanel(props: {
       <Show
         when={props.phone}
         fallback={
-          <div class="flex h-12 flex-none items-center gap-1 border-b border-divider pr-3 pl-4">
+          <div
+            data-sheet-header=""
+            class="flex h-12 flex-none items-center gap-1 border-b border-divider pr-3 pl-4"
+          >
             <span class="truncate text-sm text-subtle">{crumb()}</span>
             <div class="flex-1" />
             <IconAction

@@ -116,12 +116,19 @@ export function diff(saved: Settings, d: SpeedDraft): Diff {
 
   const count = (
     field:
-      "max_connections" | "max_connections_per_torrent" | "max_uploads" | "max_uploads_per_torrent",
+      | "max_connections"
+      | "max_connections_per_torrent"
+      | "max_uploads"
+      | "max_uploads_per_torrent",
     nullable: boolean,
+    min = 0,
   ) => {
     const v = parseCount(d[field], nullable);
     if (v === undefined) {
       errors[field] = nullable ? "A whole number, or empty." : "A whole number.";
+      changed.add(field);
+    } else if (min > 0 && v !== null && v < min) {
+      errors[field] = `At least ${min}.`;
       changed.add(field);
     } else if (v !== (saved[field] ?? null)) {
       (patch as Record<string, unknown>)[field] = v;
@@ -129,8 +136,8 @@ export function diff(saved: Settings, d: SpeedDraft): Diff {
       names.push(field);
     }
   };
-  count("max_connections", false);
-  count("max_connections_per_torrent", false);
+  count("max_connections", false, 1);
+  count("max_connections_per_torrent", false, 1);
   count("max_uploads", false);
   count("max_uploads_per_torrent", true);
 

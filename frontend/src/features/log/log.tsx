@@ -294,7 +294,10 @@ function EntryPanel(props: {
   };
   return (
     <div class="flex h-full min-h-0 flex-col bg-card">
-      <div class="flex h-12 flex-none items-center gap-1 border-b border-divider pr-3 pl-4">
+      <div
+        data-sheet-header=""
+        class="flex h-12 flex-none items-center gap-1 border-b border-divider pr-3 pl-4"
+      >
         <span class="min-w-0 flex-1 truncate mono text-sm text-subtle">
           {props.entry ? `entry #${props.entry.id}` : "Main log"}
         </span>
@@ -385,10 +388,12 @@ function EntryPanel(props: {
                     )}
                   </Show>
                   <Prop label="Same message">
-                    {(same()?.lastDay ?? 1) > 1
-                      ? `${same()?.lastDay} times in the last day`
-                      : "once in the last day"}
-                    <Show when={(same()?.lastDay ?? 1) > 1}>
+                    {(same()?.lastDay ?? 0) === 0
+                      ? "none in the last day"
+                      : same()?.lastDay === 1
+                        ? "once in the last day"
+                        : `${same()?.lastDay} times in the last day`}
+                    <Show when={(same()?.lastDay ?? 0) > 1}>
                       <button
                         type="button"
                         class="text-subtle underline-offset-2 hover:text-foreground hover:underline"
@@ -563,12 +568,14 @@ export default function Log() {
           selected={selected()}
           onSelect={select}
           empty={
-            <p class="m-0 p-4 text-sm text-subtle">
+            <p class={cn("m-0 p-4 text-sm", log.isError ? "text-danger" : "text-subtle")}>
               {log.isLoading
                 ? "Reading the log…"
-                : shown().length === 0
-                  ? "The log is empty."
-                  : "No entry matches."}
+                : log.isError
+                  ? "The log could not be read."
+                  : shown().length === 0
+                    ? "The log is empty."
+                    : "No entry matches."}
             </p>
           }
           footer={

@@ -208,8 +208,17 @@ describe("finishedIn", () => {
     });
     expect(finishedIn(before, u).map((t) => t.name)).toEqual(["done"]);
   });
-  it("says nothing on a full snapshot", () => {
+  it("says nothing on the initial full snapshot", () => {
     const u = sync({ torrents: { [A]: torrent({ hash: A, complete: true }) } });
-    expect(finishedIn(before, u)).toEqual([]);
+    expect(finishedIn({}, u)).toEqual([]);
+  });
+  it("reports completions observed across a reconnect full snapshot", () => {
+    const u = sync({
+      torrents: {
+        [A]: torrent({ hash: A, complete: true, name: "reconnected" }),
+        [B]: torrent({ hash: B, complete: true }),
+      },
+    });
+    expect(finishedIn(before, u).map((t) => t.name)).toEqual(["reconnected"]);
   });
 });

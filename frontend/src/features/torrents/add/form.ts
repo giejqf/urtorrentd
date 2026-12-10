@@ -34,7 +34,11 @@ function magnetName(text: string): string | null {
   return null;
 }
 
-/** The last path segment of a URL, or its host. */
+/**
+ * A safe label for a torrent URL before metadata arrives: the `.torrent`
+ * filename when the path ends with one, otherwise only the host (private
+ * tracker download URLs often carry passkeys in the last path segment).
+ */
 function urlName(text: string): string {
   try {
     const u = new URL(text);
@@ -42,9 +46,16 @@ function urlName(text: string): string {
       .split("/")
       .filter((s) => s !== "")
       .at(-1);
-    return last ? decodeURIComponent(last) : u.hostname;
+    if (last && /\.torrent$/i.test(last)) {
+      try {
+        return decodeURIComponent(last);
+      } catch {
+        return last;
+      }
+    }
+    return u.hostname || "Torrent URL";
   } catch {
-    return text;
+    return "Torrent URL";
   }
 }
 

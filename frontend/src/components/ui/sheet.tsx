@@ -10,6 +10,7 @@ import type { PolymorphicProps } from "@kobalte/core/polymorphic";
 import { cva, type VariantProps } from "class-variance-authority";
 import X from "lucide-solid/icons/x";
 
+import { fromToast } from "~/components/ui/sonner";
 import { cn } from "~/lib/utils";
 
 // A panel sliding in from an edge: the detail panel and the sidebar on
@@ -53,12 +54,28 @@ const SheetContent = <T extends ValidComponent = "div">(
     "class",
     "children",
     "closeButton",
+    "onPointerDownOutside",
+    "onFocusOutside",
+    "onInteractOutside",
   ]);
   return (
     <SheetPrimitive.Portal>
       <SheetPrimitive.Overlay class="fixed inset-0 z-50 bg-overlay data-[closed]:animate-out data-[closed]:fade-out-0 data-[expanded]:animate-in data-[expanded]:fade-in-0" />
       <SheetPrimitive.Content
+        data-sheet-close={local.closeButton !== false ? "" : undefined}
         class={cn(sheetVariants({ position: local.position }), "max-h-screen", local.class)}
+        onPointerDownOutside={(e) => {
+          if (fromToast(e)) e.preventDefault();
+          local.onPointerDownOutside?.(e);
+        }}
+        onFocusOutside={(e) => {
+          if (fromToast(e)) e.preventDefault();
+          local.onFocusOutside?.(e);
+        }}
+        onInteractOutside={(e) => {
+          if (fromToast(e)) e.preventDefault();
+          local.onInteractOutside?.(e);
+        }}
         {...others}
       >
         {local.children}

@@ -147,11 +147,37 @@ const ShellLayout: ParentComponent = (props) => {
     else return;
     e.preventDefault();
   };
-  onMount(() => document.addEventListener("paste", onPaste));
-  onCleanup(() => document.removeEventListener("paste", onPaste));
+  let internalDrag = false;
+  const onDragStart = () => {
+    internalDrag = true;
+  };
+  const onDragEnd = () => {
+    internalDrag = false;
+    setDropping(false);
+  };
+  onMount(() => {
+    document.addEventListener("paste", onPaste);
+    document.addEventListener("dragstart", onDragStart, true);
+    document.addEventListener("dragend", onDragEnd, true);
+    window.addEventListener("blur", onDragEnd);
+  });
+  onCleanup(() => {
+    document.removeEventListener("paste", onPaste);
+    document.removeEventListener("dragstart", onDragStart, true);
+    document.removeEventListener("dragend", onDragEnd, true);
+    window.removeEventListener("blur", onDragEnd);
+  });
   const carries = (e: DragEvent) =>
+    !internalDrag &&
     !isOpenModal() &&
     [...(e.dataTransfer?.types ?? [])].some((t) => t === "Files" || t === "text/uri-list");
+  const isSameOriginUrl = (text: string) => {
+    try {
+      return new URL(text.trim()).origin === window.location.origin;
+    } catch {
+      return false;
+    }
+  };
   const drop = (e: DragEvent) => {
     setDropping(false);
     if (!carries(e)) return;
@@ -160,6 +186,7 @@ const ShellLayout: ParentComponent = (props) => {
     const text =
       (e.dataTransfer?.getData("text/uri-list") || e.dataTransfer?.getData("text/plain")) ?? "";
     if (files.length > 0) shell.openAdd({ files });
+    else if (isSameOriginUrl(text)) return;
     else if (parseSources(text).sources.length > 0) shell.openAdd({ links: text.trim() });
     else toast.error("Only .torrent files, magnet links and torrent URLs can be added.");
   };

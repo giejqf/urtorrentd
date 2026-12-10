@@ -203,6 +203,7 @@ function ConnectionForm(props: { saved: Schemas["Settings"] }) {
             label={`${name} listen address`}
             class="w-[200px]"
             align="left"
+            inputMode="text"
             value={draft[field]}
             muted={!on() || draft.listen_interface !== null}
             changed={changed(field)}

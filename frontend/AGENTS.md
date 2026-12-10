@@ -169,9 +169,10 @@ Unit tests sit next to their code (`format.test.ts`). The root `.gitignore` has
   - `shutting_down`: show the daemon-stopped screen.
 - **Bulk actions** send `{"hashes": [...]}` or `{"hashes": "all"}`. Their `BulkResult`
   (`applied`, `not_found`, `failed`) is shown whenever not everything applied. Never drop it.
-- **Long operations** (recheck, move, file priorities) answer as soon as the daemon accepts
+- **Long operations** (recheck, move) answer as soon as the daemon accepts
   them. Progress arrives through the live stream as the torrent's state (`checking`, `moving`),
   and failures go to the main log. Don't keep a spinner running on the HTTP call.
+  File priorities run synchronously before answering `204`.
 - **Units** are the API's: bytes, bytes per second, seconds and unix seconds. `null` means
   unlimited in requests too. User input is converted in `format.ts` and nowhere else.
 

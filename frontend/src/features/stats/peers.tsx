@@ -41,6 +41,7 @@ import { Segmented } from "~/features/settings/controls";
 import { DownloadGeoIp, GeoCredit } from "~/features/settings/geoip";
 import { useLive } from "~/features/shell/live";
 import { PageHeader } from "~/features/shell/page-header";
+import { reportBulk } from "~/features/torrents/actions";
 import { dash, formatAgo, formatBytes, formatCount, formatPercent, formatRate } from "~/lib/format";
 import { cn } from "~/lib/utils";
 
@@ -308,6 +309,12 @@ export default function PeersGeo() {
             </div>
           </Show>
         </section>
+        <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-subtle sm:hidden">
+          <GeoCredit />
+          <Show when={app.data && !located()}>
+            <DownloadGeoIp />
+          </Show>
+        </div>
         <div class="grid gap-4 xl:grid-cols-[minmax(0,1fr)_372px]">
           <Show
             when={isLive()}
@@ -389,9 +396,14 @@ function PeersTable(props: {
     ...new Set(props.peers.filter((p) => chosen().has(key(p))).map((p) => peerIp(p.address))),
   ];
   const ban = async () => {
+    const ips = toBan();
+    if (ips.length === 0) {
+      setBanning(false);
+      return;
+    }
     try {
-      await unwrap(api.POST("/api/v1/transfer/bans", { body: { peers: toBan() } }));
-      toast.success(`Banned ${toBan().length} ${toBan().length === 1 ? "address" : "addresses"}`);
+      await unwrap(api.POST("/api/v1/transfer/bans", { body: { peers: ips } }));
+      toast.success(`Banned ${ips.length} ${ips.length === 1 ? "address" : "addresses"}`);
       setChosen(new Set<string>());
       void client.invalidateQueries({
         queryKey: keys.statsReport("peers-now", { hash: props.scope ?? "" }),
@@ -406,12 +418,17 @@ function PeersTable(props: {
     const addresses = text.split(/[\s,]+/).filter((x) => x !== "");
     if (!hash || addresses.length === 0) return;
     try {
-      await unwrap(
-        api.POST("/api/v1/torrents/peers", { body: { hashes: [hash], peers: addresses } }),
+      const r = reportBulk(
+        "Add peers",
+        await unwrap(
+          api.POST("/api/v1/torrents/peers", { body: { hashes: [hash], peers: addresses } }),
+        ),
       );
-      toast.success(
-        `Asked to connect to ${addresses.length} ${addresses.length === 1 ? "peer" : "peers"}`,
-      );
+      if (r.failed.length === 0 && r.not_found.length === 0) {
+        toast.success(
+          `Asked to connect to ${addresses.length} ${addresses.length === 1 ? "peer" : "peers"}`,
+        );
+      }
     } catch (e) {
       toast.error(`Add peers: ${e instanceof ApiError ? e.message : "failed"}`);
     }
@@ -739,10 +756,17 @@ function ByPlace(props: {
           <For each={lines()}>
             {(l) => (
               <li
-                class="grid h-7 grid-cols-[26px_minmax(0,1fr)_96px_92px] items-center gap-2.5 text-sm"
+                class={cn(
+                  "grid h-7 items-center gap-2.5 text-sm",
+                  props.dim === "asn"
+                    ? "grid-cols-[minmax(0,1fr)_96px_92px]"
+                    : "grid-cols-[26px_minmax(0,1fr)_96px_92px]",
+                )}
                 title={`${l.name}: ↓ ${fmt(l.down)} · ↑ ${fmt(l.up)}`}
               >
-                <CountryCode code={props.dim === "asn" ? null : l.code} />
+                <Show when={props.dim !== "asn"}>
+                  <CountryCode code={l.code} />
+                </Show>
                 <span class="truncate">{l.name}</span>
                 <span class="flex h-2 gap-0.5 overflow-hidden rounded-xs bg-accent">
                   <span class="h-full bg-brand" style={{ width: `${(l.down / most()) * 100}%` }} />

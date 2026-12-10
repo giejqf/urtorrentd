@@ -29,7 +29,7 @@ import { useAppInfo, useStatsInfo } from "~/features/settings/app-info";
 import { Segmented } from "~/features/settings/controls";
 import { useLive } from "~/features/shell/live";
 import { PageHeader } from "~/features/shell/page-header";
-import { actions } from "~/features/torrents/actions";
+import { actions, reportBulk } from "~/features/torrents/actions";
 import {
   byteUnit,
   dash,
@@ -561,12 +561,17 @@ function Problems(props: {
     if (!r) return;
     setBusy(true);
     try {
-      const out = await unwrap(
-        api.POST("/api/v1/torrents/trackers/remove", {
-          body: { hashes: r.hashes, hosts: [r.host] },
-        }),
+      const out = reportBulk(
+        "Remove tracker",
+        await unwrap(
+          api.POST("/api/v1/torrents/trackers/remove", {
+            body: { hashes: r.hashes, hosts: [r.host] },
+          }),
+        ),
       );
-      toast.success(`Removed ${r.host} from ${out.applied.length} torrents`);
+      if (out.failed.length === 0 && out.not_found.length === 0) {
+        toast.success(`Removed ${r.host} from ${out.applied.length} torrents`);
+      }
       setRemoving(null);
       void refresh();
     } catch (e) {
@@ -578,10 +583,15 @@ function Problems(props: {
   const addDefaults = async () => {
     const hashes = props.without.public;
     try {
-      const out = await unwrap(
-        api.POST("/api/v1/torrents/trackers", { body: { hashes, urls: defaults() } }),
+      const out = reportBulk(
+        "Add trackers",
+        await unwrap(
+          api.POST("/api/v1/torrents/trackers", { body: { hashes, urls: defaults() } }),
+        ),
       );
-      toast.success(`Added ${defaults().length} trackers to ${out.applied.length} torrents`);
+      if (out.failed.length === 0 && out.not_found.length === 0) {
+        toast.success(`Added ${defaults().length} trackers to ${out.applied.length} torrents`);
+      }
       void refresh();
     } catch (e) {
       toast.error(`Add trackers: ${e instanceof ApiError ? e.message : "failed"}`);

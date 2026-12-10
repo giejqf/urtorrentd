@@ -28,7 +28,7 @@ export function SettingsFrame(props: {
   const shell = useShell();
   return (
     <main class="relative flex min-w-0 flex-1 flex-col">
-      <div class="flex h-12 flex-none items-center gap-2.5 border-b border-divider px-4">
+      <div class="flex min-h-12 flex-none flex-wrap items-center gap-x-2.5 gap-y-1.5 border-b border-divider px-4 py-1.5">
         <Button
           variant="ghost"
           size="icon"

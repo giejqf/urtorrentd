@@ -117,9 +117,14 @@ export class Daemon {
       { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, RUST_LOG: "warn" } },
     );
     const d = new Daemon(`http://127.0.0.1:${port}`, opts.peerIp, dir, proc);
-    await d.waitUp();
-    if (!opts.fresh) await d.setup();
-    return d;
+    try {
+      await d.waitUp();
+      if (!opts.fresh) await d.setup();
+      return d;
+    } catch (e) {
+      await d.stop();
+      throw e;
+    }
   }
 
   private async waitUp(): Promise<void> {

@@ -30,11 +30,17 @@ import { api, ApiError, type Schemas, unwrap } from "~/api/client";
 import { keys } from "~/api/keys";
 import { Kbd } from "~/components/kbd";
 import { ProgressRing } from "~/components/progress-ring";
+import { fromToast } from "~/components/ui/sonner";
 import { useAuth } from "~/features/auth/auth";
 import { SECTIONS } from "~/features/settings/nav-sections";
-import { kbText } from "~/features/settings/speed-form";
 import { REPORTS } from "~/features/stats/sidebar";
-import { formatBytes, formatCount, formatPercent, formatShortDate } from "~/lib/format";
+import {
+  formatBytes,
+  formatCount,
+  formatLimit,
+  formatPercent,
+  formatShortDate,
+} from "~/lib/format";
 import { canHandleMagnets, handleMagnets } from "~/lib/magnets";
 import { useSettled } from "~/lib/settled";
 import {
@@ -134,7 +140,7 @@ export function CommandPalette(props: { open: boolean; onOpenChange: (open: bool
   const commands = createMemo<Command[]>(() => {
     const s = settings.data;
     const limits = s
-      ? ` · ${kbText(s.alt_download_limit) || "∞"} / ${kbText(s.alt_upload_limit) || "∞"} kB/s`
+      ? ` · ${formatLimit(s.alt_download_limit)} / ${formatLimit(s.alt_upload_limit)}`
       : "";
     return [
       {
@@ -230,6 +236,7 @@ export function CommandPalette(props: { open: boolean; onOpenChange: (open: bool
   // Keys that work anywhere.
   const onKey = (e: KeyboardEvent) => {
     if (e.key.toLowerCase() === "k" && (e.metaKey || e.ctrlKey) && !e.altKey) {
+      if (!props.open && isOpenModal()) return;
       e.preventDefault();
       e.stopPropagation();
       setOpen(!props.open);
@@ -262,6 +269,15 @@ export function CommandPalette(props: { open: boolean; onOpenChange: (open: bool
           <DialogPrimitive.Overlay class="fixed inset-0 z-50 bg-overlay data-[expanded]:animate-in data-[expanded]:fade-in-0" />
           <div class="fixed inset-0 z-50 flex items-start justify-center px-4 pt-[min(120px,12vh)] max-sm:px-2 max-sm:pt-2">
             <DialogPrimitive.Content
+              onPointerDownOutside={(e) => {
+                if (fromToast(e)) e.preventDefault();
+              }}
+              onFocusOutside={(e) => {
+                if (fromToast(e)) e.preventDefault();
+              }}
+              onInteractOutside={(e) => {
+                if (fromToast(e)) e.preventDefault();
+              }}
               onCloseAutoFocus={(e) => {
                 // Back where the user was, or to the page itself: focus left
                 // on the removed field would swallow every key after.
@@ -452,11 +468,13 @@ function Palette(props: { commands: Command[]; onClose: () => void }) {
     }
     return words() === settled() ? `Nothing found for “${words()}”.` : "Searching…";
   };
+  let inputEl: HTMLInputElement | undefined;
   return (
     <>
       <div class="flex h-[52px] flex-none items-center gap-2.5 border-b border-divider px-4">
         <Search size={16} class="flex-none text-subtle" />
         <input
+          ref={inputEl}
           role="combobox"
           aria-expanded="true"
           aria-controls="palette-results"
@@ -490,6 +508,7 @@ function Palette(props: { commands: Command[]; onClose: () => void }) {
                 onClick={() => {
                   setChosen(s.value);
                   setText(words());
+                  inputEl?.focus();
                 }}
               >
                 {s.label}

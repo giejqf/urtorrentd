@@ -44,7 +44,8 @@ function DaysPicker(props: { range: Range; now: number }) {
   const [from, setFrom] = createSignal("");
   const [to, setTo] = createSignal("");
   const today = () => localDay(props.now);
-  const bad = () => from() === "" || to() === "" || from() > to();
+  const bad = () =>
+    from() === "" || to() === "" || from() > to() || from() > today() || to() > today();
   return (
     <Popover
       open={open()}
@@ -68,7 +69,7 @@ function DaysPicker(props: { range: Range; now: number }) {
             From
             <input
               type="date"
-              class="h-8 rounded-md border border-input bg-transparent px-2 text-sm text-foreground [color-scheme:dark]"
+              class="h-8 rounded-md border border-input bg-transparent px-2 text-sm text-foreground"
               value={from()}
               max={today()}
               onInput={(e) => setFrom(e.currentTarget.value)}
@@ -78,7 +79,7 @@ function DaysPicker(props: { range: Range; now: number }) {
             To
             <input
               type="date"
-              class="h-8 rounded-md border border-input bg-transparent px-2 text-sm text-foreground [color-scheme:dark]"
+              class="h-8 rounded-md border border-input bg-transparent px-2 text-sm text-foreground"
               value={to()}
               max={today()}
               onInput={(e) => setTo(e.currentTarget.value)}

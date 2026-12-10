@@ -9,6 +9,7 @@ import * as DialogPrimitive from "@kobalte/core/dialog";
 import type { PolymorphicProps } from "@kobalte/core/polymorphic";
 import X from "lucide-solid/icons/x";
 
+import { fromToast } from "~/components/ui/sonner";
 import { cn } from "~/lib/utils";
 
 const Dialog = DialogPrimitive.Root;
@@ -33,12 +34,34 @@ type DialogContentProps<T extends ValidComponent = "div"> =
 const DialogContent = <T extends ValidComponent = "div">(
   props: PolymorphicProps<T, DialogContentProps<T>>,
 ) => {
-  const [local, rest] = splitProps(props as DialogContentProps, ["class", "children", "noClose"]);
+  const [local, rest] = splitProps(props as DialogContentProps, [
+    "class",
+    "children",
+    "noClose",
+    "onPointerDownOutside",
+    "onFocusOutside",
+    "onInteractOutside",
+  ]);
   return (
     <DialogPrimitive.Portal>
       <DialogPrimitive.Overlay class={dialogOverlay} />
       <div class={dialogPositioner}>
-        <DialogPrimitive.Content class={cn(dialogContent, local.class)} {...rest}>
+        <DialogPrimitive.Content
+          class={cn(dialogContent, local.class)}
+          onPointerDownOutside={(e) => {
+            if (fromToast(e)) e.preventDefault();
+            local.onPointerDownOutside?.(e);
+          }}
+          onFocusOutside={(e) => {
+            if (fromToast(e)) e.preventDefault();
+            local.onFocusOutside?.(e);
+          }}
+          onInteractOutside={(e) => {
+            if (fromToast(e)) e.preventDefault();
+            local.onInteractOutside?.(e);
+          }}
+          {...rest}
+        >
           {local.children}
           <Show when={!local.noClose}>
             <DialogPrimitive.CloseButton

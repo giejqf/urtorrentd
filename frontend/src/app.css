@@ -228,7 +228,6 @@
   --color-cat-4: var(--cat-4);
   --color-cat-5: var(--cat-5);
   --color-cat-6: var(--cat-6);
-  --color-grid-line: var(--grid-line);
   --color-overlay: var(--overlay);
 
   --font-sans: "Geist Variable", system-ui, -apple-system, "Segoe UI", sans-serif;
@@ -297,7 +296,8 @@
   }
 
   :focus-visible {
-    outline: none;
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
   }
 
   button,
@@ -383,4 +383,98 @@
     opacity: 0;
     transform: scale(1.8);
   }
+}
+
+/* Toast notifications (solid-sonner): unlayered with higher specificity so the
+   app's design tokens win over solid-sonner's runtime-injected stylesheet in
+   both dark and light themes, and toasts remain interactive over modals. */
+[data-sonner-toaster].toaster {
+  pointer-events: auto;
+  font-family: var(--font-sans);
+}
+[data-sonner-toaster].toaster [data-sonner-toast][data-styled="true"] {
+  padding: 12px 14px;
+  background: var(--popover);
+  border: 1px solid var(--border);
+  color: var(--popover-foreground);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-menu);
+  font-size: var(--text-base);
+  line-height: 1.4;
+}
+[data-sonner-toaster].toaster [data-sonner-toast][data-styled="true"]:focus-visible {
+  outline: none;
+  box-shadow:
+    var(--shadow-menu),
+    0 0 0 2px var(--ring);
+}
+[data-sonner-toaster].toaster [data-sonner-toast][data-styled="true"] [data-title] {
+  font-weight: 500;
+  line-height: 1.4;
+}
+[data-sonner-toaster].toaster [data-sonner-toast][data-styled="true"] [data-description] {
+  color: var(--muted-foreground);
+  font-size: var(--text-sm);
+}
+[data-sonner-toaster].toaster
+  [data-sonner-toast][data-styled="true"][data-type="error"]
+  [data-icon] {
+  color: var(--danger);
+}
+[data-sonner-toaster].toaster
+  [data-sonner-toast][data-styled="true"][data-type="success"]
+  [data-icon] {
+  color: var(--ok);
+}
+[data-sonner-toaster].toaster
+  [data-sonner-toast][data-styled="true"][data-type="warning"]
+  [data-icon] {
+  color: var(--warn);
+}
+[data-sonner-toaster].toaster
+  [data-sonner-toast][data-styled="true"][data-type="info"]
+  [data-icon] {
+  color: var(--brand);
+}
+[data-sonner-toaster].toaster[data-sonner-theme]
+  [data-sonner-toast][data-styled="true"]
+  [data-button] {
+  background: var(--primary);
+  color: var(--primary-foreground);
+}
+[data-sonner-toaster].toaster[data-sonner-theme]
+  [data-sonner-toast][data-styled="true"]
+  [data-cancel] {
+  background: var(--muted);
+  color: var(--muted-foreground);
+}
+[data-sonner-toaster].toaster[data-sonner-theme]
+  [data-sonner-toast][data-styled="true"]
+  [data-close-button] {
+  background: var(--popover);
+  border-color: var(--border);
+  color: var(--muted-foreground);
+}
+[data-sonner-toaster].toaster[data-sonner-theme]
+  [data-sonner-toast][data-styled="true"]:hover
+  [data-close-button]:hover {
+  background: var(--accent);
+  border-color: var(--border-strong);
+  color: var(--foreground);
+}
+[data-sonner-toaster].toaster[data-sonner-theme]
+  [data-sonner-toast][data-styled="true"]
+  [data-close-button]:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--ring);
+}
+@media (max-width: 639.9px) {
+  [data-sonner-toaster].toaster[data-y-position="bottom"] {
+    bottom: calc(5.75rem + env(safe-area-inset-bottom));
+  }
+}
+
+/* Panels rendered inside a Sheet leave room for the sheet's corner close button. */
+[data-sheet-close] [data-sheet-header] {
+  padding-right: 3rem;
 }

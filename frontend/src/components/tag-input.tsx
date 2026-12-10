@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 urtorrentd contributors
 
-import { createSignal, For } from "solid-js";
+import { createSignal, createUniqueId, For } from "solid-js";
 
 import { cn } from "~/lib/utils";
 
@@ -19,12 +19,18 @@ export function TagInput(props: {
   class?: string;
 }) {
   const [text, setText] = createSignal("");
-  const listId = () => `${props.id ?? "tags"}-suggestions`;
+  const uid = createUniqueId();
+  const listId = () => `${props.id ?? `tags-${uid}`}-suggestions`;
   const add = (raw: string) => {
-    const tags = raw
-      .split(",")
-      .map((t) => t.trim())
-      .filter((t) => t !== "" && !props.value.includes(t));
+    const seen = new Set(props.value);
+    const tags: string[] = [];
+    for (const part of raw.split(",")) {
+      const t = part.trim();
+      if (t !== "" && !seen.has(t)) {
+        seen.add(t);
+        tags.push(t);
+      }
+    }
     if (tags.length > 0) props.onChange([...props.value, ...tags]);
     setText("");
   };

@@ -72,13 +72,13 @@ test("security: the request, sessions and bans, the key, the HTTP layer, cookies
   await done.click();
   await expect(shown).toBeHidden();
   await expect(page.getByText(key)).toHaveCount(0);
+  await expect(page.getByText(/created .* · not used since the daemon started/)).toBeVisible();
   daemon.api = createClient<paths>({
     baseUrl: daemon.url,
     headers: { authorization: `Bearer ${key}` },
   });
   const account = (await daemon.api.GET("/api/v1/auth/account")).data;
   expect(account?.api_key?.created).toBeGreaterThan(0);
-  await expect(page.getByText(/created .* · not used since the daemon started/)).toBeVisible();
 
   // Limits and the HTTP layer, saved together.
   await field(page, "Sessions expire after").fill("24");

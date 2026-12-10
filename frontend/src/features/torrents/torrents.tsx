@@ -212,6 +212,7 @@ function Screen() {
 
   const select = (hash: string, mode: SelectMode) => {
     if (mode === "toggle") {
+      pendingOne = null;
       const next = new Set(selection());
       if (next.has(hash)) {
         next.delete(hash);
@@ -222,12 +223,14 @@ function Screen() {
       next.add(hash);
       setPicked(next);
     } else if (mode === "range" && anchor && order().includes(anchor)) {
+      pendingOne = null;
       const ends = [order().indexOf(anchor), order().indexOf(hash)].sort((x, y) => x - y);
       const from = ends[0] ?? 0;
       setPicked(new Set(order().slice(from, (ends[1] ?? from) + 1)));
       open(hash);
       return;
     } else if (hash === focus()) {
+      pendingOne = null;
       setPicked(new Set([hash]));
     } else {
       pendingOne = hash;
@@ -261,31 +264,34 @@ function Screen() {
     setPicked(new Set<string>());
     open(null);
   };
-  const copyMagnets = () =>
-    void copy(
-      chosen()
-        .map((h) => live.state.torrents[h]?.magnet_uri ?? "")
-        .filter((m) => m !== "")
-        .join("\n"),
-      selection().size === 1 ? "Magnet link" : "Magnet links",
-    );
+  const copyMagnets = () => {
+    const text = chosen()
+      .map((h) => live.state.torrents[h]?.magnet_uri ?? "")
+      .filter((m) => m !== "")
+      .join("\n");
+    if (text === "") return;
+    void copy(text, selection().size === 1 ? "Magnet link" : "Magnet links");
+  };
 
   // The keys the context menu shows (S, ⇧F, R, A, L, M, ⌘C, ⌫) and the list's own.
   const onKey = (e: KeyboardEvent) => {
+    if (e.altKey) return;
     const key = e.key;
     const mod = e.metaKey || e.ctrlKey;
+    const hashes = chosen();
     if (key === "ArrowDown" || (key === "j" && !mod)) move(1, e.shiftKey);
     else if (key === "ArrowUp" || (key === "k" && !mod)) move(-1, e.shiftKey);
     else if (key === "Home") move(-order().length, e.shiftKey);
     else if (key === "End") move(order().length, e.shiftKey);
     else if (key === " " || (key === "s" && !mod)) toggleRun();
-    else if (key === "F" && e.shiftKey && !mod) void actions.forceStart(chosen(), true);
-    else if (key === "r" && !mod) void actions.recheck(chosen());
-    else if (key === "a" && !mod) void actions.reannounce(chosen());
-    else if (key === "l" && !mod) dialogs.shareLimits(chosen());
-    else if (key === "m" && !mod) dialogs.move(chosen());
-    else if (key === "c" && mod) copyMagnets();
-    else if (key === "Delete" || key === "Backspace") dialogs.remove(chosen());
+    else if (key === "F" && e.shiftKey && !mod && hashes.length > 0)
+      void actions.forceStart(hashes, true);
+    else if (key === "r" && !mod && hashes.length > 0) void actions.recheck(hashes);
+    else if (key === "a" && !mod && hashes.length > 0) void actions.reannounce(hashes);
+    else if (key === "l" && !mod && hashes.length > 0) dialogs.shareLimits(hashes);
+    else if (key === "m" && !mod && hashes.length > 0) dialogs.move(hashes);
+    else if (key === "c" && mod && hashes.length > 0) copyMagnets();
+    else if ((key === "Delete" || key === "Backspace") && hashes.length > 0) dialogs.remove(hashes);
     else if (key === "Escape") clear();
     else if (key === "a" && mod) setPicked(new Set(order()));
     else return;

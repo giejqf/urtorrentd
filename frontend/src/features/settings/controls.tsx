@@ -277,7 +277,7 @@ export function Segmented<T extends string>(props: {
   label: string;
   /** `danger`: a choice that destroys something, red when chosen. */
   options: readonly { value: T; label: string; danger?: boolean }[];
-  value: T;
+  value: T | null;
   onChange: (v: T) => void;
   changed?: boolean;
   /** The design's `.seg2`: 22px buttons in 11px type (the detail panel). */
@@ -401,7 +401,7 @@ export function SaveBar(props: {
       <div
         role="region"
         aria-label="Unsaved changes"
-        class="absolute bottom-5 left-1/2 flex max-w-[calc(100%-2rem)] -translate-x-1/2 items-center gap-3 rounded-xl border border-border bg-accent/90 py-2 pr-2 pl-4 shadow-card backdrop-blur-sm"
+        class="absolute bottom-5 left-1/2 flex max-w-[calc(100%-2rem)] -translate-x-1/2 flex-wrap items-center gap-x-3 gap-y-1.5 rounded-xl border border-border bg-accent/90 py-2 pr-2 pl-4 shadow-card backdrop-blur-sm"
       >
         <StatusDot class={props.error ? "bg-danger" : "bg-warn"} />
         <span class="font-medium whitespace-nowrap">

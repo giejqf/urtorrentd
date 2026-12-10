@@ -71,14 +71,13 @@ import {
   trackerLabel,
 } from "~/features/torrents/view";
 import { formatCount, formatBytes, formatRate } from "~/lib/format";
-import { askToNotify, canNotify } from "~/lib/notify";
+import { askToNotify, canNotify, notifyActive, refreshNotifyPermission } from "~/lib/notify";
 import {
   ACCENTS,
   accentChoice,
   isAccent,
   isThemeChoice,
   isUnits,
-  notifyChoice,
   setAccentChoice,
   setNotifyChoice,
   setThemeChoice,
@@ -216,9 +215,13 @@ export function ConnectionDot() {
 
 /** Finished downloads notify once the browser allows it. */
 async function switchNotify(on: boolean): Promise<void> {
-  if (on && !(await askToNotify())) {
-    toast.error("The browser does not allow notifications for this page: see its site settings.");
-    return;
+  if (on) {
+    const permission = await askToNotify();
+    if (permission === "denied") {
+      toast.error("The browser does not allow notifications for this page: see its site settings.");
+      return;
+    }
+    if (permission !== "granted") return;
   }
   setNotifyChoice(on ? "on" : "off");
 }
@@ -242,7 +245,7 @@ export function InstanceMenu() {
   };
   return (
     <>
-      <DropdownMenu>
+      <DropdownMenu onOpenChange={(open) => open && refreshNotifyPermission()}>
         <DropdownMenuTrigger
           as="button"
           class="flex h-7 min-w-0 items-center gap-1.5 rounded-md px-1.5 text-base hover:bg-accent"
@@ -316,7 +319,7 @@ export function InstanceMenu() {
           </DropdownMenuSub>
           <Show when={canNotify()}>
             <DropdownMenuCheckboxItem
-              checked={notifyChoice() === "on"}
+              checked={notifyActive()}
               onChange={(on) => void switchNotify(on)}
             >
               Notify when downloads finish
@@ -494,7 +497,7 @@ export function Sidebar(props: { class?: string; onNavigate?: () => void }) {
   const location = useLocation();
   return (
     <aside class={cn("min-h-0 flex-col bg-sidebar", props.class)} aria-label="Sidebar">
-      <div class="flex h-12 flex-none items-center gap-2 px-3">
+      <div data-sheet-header="" class="flex h-12 flex-none items-center gap-2 px-3">
         <LogoMark />
         <InstanceMenu />
         <div class="flex-1" />

@@ -121,6 +121,10 @@ export function createSources(isAdded: (hash: string) => boolean) {
       });
       return;
     }
+    // Claim a preview slot synchronously so concurrent pastes obey MAX_PREVIEWS.
+    set(key, (s) => {
+      s.previewed = true;
+    });
     try {
       const p = await unwrap(api.POST("/api/v1/previews", { body: { source: text } }));
       if (!list.some((s) => s.key === key)) {
@@ -128,11 +132,11 @@ export function createSources(isAdded: (hash: string) => boolean) {
         void drop(p.hash);
         return;
       }
-      set(key, (s) => {
-        s.previewed = true;
-      });
       apply(key, p);
     } catch (e) {
+      set(key, (s) => {
+        s.previewed = false;
+      });
       failed(key, e);
     }
   };
