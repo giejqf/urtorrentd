@@ -78,7 +78,13 @@ impl Daemon {
     /// restarts; unusable metadata is refused (`busy`).
     pub(crate) async fn start_torrent(&self, hash: InfoHash, id: TorrentId) -> ApiResult<()> {
         self.session.resume(id).await?;
-        self.edit_record(hash, |r| r.stopped = false)
+        // `forced` too: a held torrent's hold ends the way it was last
+        // started (`finish_hold`; a held torrent always reads not
+        // auto-managed, so the record is what remembers).
+        self.edit_record(hash, |r| {
+            r.stopped = false;
+            r.forced = false;
+        })
     }
 
     /// Stop.
@@ -99,10 +105,13 @@ impl Daemon {
     ) -> ApiResult<()> {
         if on {
             self.session.force_resume(id).await?;
-            self.edit_record(hash, |r| r.stopped = false)
+            self.edit_record(hash, |r| {
+                r.stopped = false;
+                r.forced = true;
+            })
         } else {
             self.session.set_auto_managed(id, true).await?;
-            Ok(())
+            self.edit_record(hash, |r| r.forced = false)
         }
     }
 

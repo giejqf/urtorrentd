@@ -48,7 +48,9 @@ pub(crate) async fn login(
             st.settings.api_ban_duration,
         )
     };
-    let ok = if req.username.len() > 256 || req.password.len() > 4096 {
+    // Longer than any credentials `check_credentials` accepts (counted the
+    // same way, in characters): no hash to compute.
+    let ok = if req.username.chars().count() > 128 || req.password.chars().count() > 1024 {
         false
     } else {
         let _permit = d

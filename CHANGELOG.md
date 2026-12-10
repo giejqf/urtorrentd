@@ -51,12 +51,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   queue mode (`forced`) and `stopped`, event pump starts before restore with lag
   reconciliation, restored checking torrents wait for baselines before recording
   stats, move tasks queue and finish cleanly on shutdown, GeoIP reloads run off
-  locks and stage DB-IP Lite pairs atomically, webhooks bound concurrency and
-  abort retries on delete/disable/shutdown, statistics persist idle metadata
+  locks and stage DB-IP Lite pairs atomically, a webhook gets at most 4
+  requests at once (one that does not answer no longer delays the others; past
+  16 384 waiting deliveries new events are dropped and logged) and stops
+  retrying when deleted, turned off or at shutdown, statistics persist idle metadata
   changes and use monotonic peer connection identity, RSS guards against
   feed-delete/URL-change races, prunes deleted feeds from rules, fixes ancestor
-  folder moves, bounds XML nesting and matches underscore-separated episodes, and
-  watch folders skip file symlinks and verify file identity before rename/delete.
+  folder moves, bounds XML nesting and matches underscore-separated episodes
+  (a stored rule that breaks the new length limits is logged when skipped), and
+  watch folders check that a file is still the one read before renaming or
+  deleting it (symbolic links to files are still taken).
 
 ### Changed
 

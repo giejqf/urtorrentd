@@ -90,7 +90,10 @@ struct Scan {
 }
 
 fn file_key(path: &Path) -> std::io::Result<Option<FileKey>> {
-    let meta = std::fs::symlink_metadata(path)?;
+    // Through a symbolic link to a file, the file's (the inode compared after
+    // opening is the file's too); renaming or deleting then acts on the
+    // link, never on the file it names.
+    let meta = std::fs::metadata(path)?;
     if !meta.is_file() {
         return Ok(None);
     }
@@ -139,8 +142,8 @@ fn scan(
                 if entry.file_name().to_string_lossy().starts_with('.') {
                     continue;
                 }
-                // The entry's own type: symbolic links (to folders or files)
-                // are not followed.
+                // The entry's own type: a symbolic link to a folder is not
+                // followed; one to a file is read (`file_key` follows it).
                 let Ok(ft) = entry.file_type() else {
                     continue;
                 };
@@ -151,7 +154,7 @@ fn scan(
                     }
                     continue;
                 }
-                if !ft.is_file() {
+                if !(ft.is_file() || ft.is_symlink()) {
                     continue;
                 }
                 let Some(kind) = kind_of(&path) else {
@@ -418,7 +421,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn files_are_taken_when_settled_and_links_are_not_followed() {
+    fn files_are_taken_when_settled_and_folder_links_are_not_followed() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         std::fs::create_dir_all(root.join("sub/deeper")).unwrap();
@@ -433,13 +436,15 @@ mod tests {
             std::fs::write(root.join(p), b"x").unwrap();
         }
         std::os::unix::fs::symlink(root.join("sub"), root.join("link")).unwrap();
+        // A link to a file is taken (as 0.16.0 did); a dangling one is not.
         let outside = tempfile::tempdir().unwrap();
-        std::fs::write(outside.path().join("leak.torrent"), b"x").unwrap();
+        std::fs::write(outside.path().join("linked.torrent"), b"x").unwrap();
         std::os::unix::fs::symlink(
-            outside.path().join("leak.torrent"),
+            outside.path().join("linked.torrent"),
             root.join("file-link.torrent"),
         )
         .unwrap();
+        std::os::unix::fs::symlink(root.join("nowhere"), root.join("dangling.torrent")).unwrap();
         let folder = |recursive| WatchFolder {
             path: root.to_string_lossy().into_owned(),
             recursive,
@@ -473,13 +478,14 @@ mod tests {
                 later,
                 mono
             )),
-            ["a.torrent", "b.MAGNET"]
+            ["a.torrent", "b.MAGNET", "file-link.torrent"]
         );
         assert_eq!(
             names(&scan(&[folder(true)], &HashSet::new(), &empty, later, mono)),
             [
                 "a.torrent",
                 "b.MAGNET",
+                "file-link.torrent",
                 "sub/d.torrent",
                 "sub/deeper/e.torrent"
             ]
@@ -493,7 +499,7 @@ mod tests {
             mono,
         );
         assert!(s.found.is_empty());
-        assert_eq!(s.seen.len(), 2);
+        assert_eq!(s.seen.len(), 3);
         // A missing folder is an error, not a panic.
         let gone = WatchFolder {
             path: root.join("nope").to_string_lossy().into_owned(),

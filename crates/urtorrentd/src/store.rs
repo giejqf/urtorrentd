@@ -157,8 +157,9 @@ pub struct TorrentRecord {
     /// its metadata arrives (the setting was on when it was added).
     #[serde(default)]
     pub exclude_files: bool,
-    /// A held torrent that was added forced (should call `force_resume` instead
-    /// of `resume` once its hold ends).
+    /// Added or last started forced: a held torrent's hold then ends with
+    /// `force_resume` instead of `resume` (a held torrent always reads not
+    /// auto-managed, so only the record knows). Read by `finish_hold` alone.
     #[serde(default)]
     pub forced: bool,
 }

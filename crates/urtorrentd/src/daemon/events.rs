@@ -18,13 +18,36 @@ use crate::stats::peers::PeerSample;
 use crate::util::{blocking, hex, now};
 
 pub(crate) async fn run(daemon: Weak<Daemon>, mut events: EventStream) {
-    while let Some(ev) = events.recv().await {
+    // After `Event::Lagged`, the events queued behind the gap go first, and
+    // the state is reconciled once the queue is empty: what those events
+    // bring is then not done a second time by the reconciliation.
+    let mut reconcile = false;
+    loop {
+        let ev = match reconcile.then(|| events.try_recv()) {
+            Some(Some(ev)) => Some(ev),
+            Some(None) => {
+                reconcile = false;
+                let Some(d) = daemon.upgrade() else {
+                    return;
+                };
+                if d.is_closed() {
+                    return;
+                }
+                d.reconcile_after_lag().await;
+                continue;
+            }
+            None => events.recv().await,
+        };
+        let Some(ev) = ev else {
+            return;
+        };
         let Some(d) = daemon.upgrade() else {
             return;
         };
         if d.is_closed() {
             return;
         }
+        reconcile |= matches!(ev, Event::Lagged { .. });
         d.on_event(ev).await;
     }
 }
@@ -193,7 +216,7 @@ impl Daemon {
                     }
                 }
                 self.clear_file_index();
-                self.reconcile_after_lag().await;
+                // `run` reconciles the state once the queue is empty.
             }
             _ => {}
         }
@@ -205,6 +228,17 @@ impl Daemon {
         let Some(hash) = self.hash_of(id) else {
             return;
         };
+        // Handled already (the record drops the magnet link once the
+        // `.torrent` is stored): a reconciliation after `Lagged` and the
+        // event itself can both get here.
+        if self
+            .state()
+            .torrents
+            .get(&hash)
+            .is_some_and(|e| e.record.magnet.is_none())
+        {
+            return;
+        }
         self.lifecycle(hash, TimelineKind::Metadata, None).await;
         match self.session.torrent_file(id).await {
             Ok(Some(bytes)) => {
@@ -313,15 +347,20 @@ impl Daemon {
         }
     }
 
-    /// Reconcile stateful transitions that may have been missed when
-    /// `Event::Lagged` dropped engine events: unsaved magnet metadata, held
-    /// torrents, completed staged downloads, suffixes and settled previews.
+    /// After `Event::Lagged`, once the events queued behind the gap are
+    /// handled (`run`): do what the dropped ones would have done. Magnets
+    /// whose metadata is not stored yet (`on_metadata` also finishes their
+    /// hold), complete torrents still in their download path, previews that
+    /// settled, and, in the background, the incomplete-file suffix.
+    ///
+    /// Held torrents are left alone: a magnet's hold ends in `on_metadata`,
+    /// and any other held torrent is a `.torrent` whose add is still under
+    /// way (`add_one` ends its hold after the layout renames).
     async fn reconcile_after_lag(self: &Arc<Self>) {
         let Ok(statuses) = self.session.statuses().await else {
             return;
         };
         let mut metadata_ids = Vec::new();
-        let mut held_ids = Vec::new();
         let mut finished_ids = Vec::new();
         let mut suffix_ids = Vec::new();
         let mut preview_ready = Vec::new();
@@ -333,9 +372,10 @@ impl Daemon {
                 if let Some(e) = st.torrents.get(&s.info_hash) {
                     if s.has_metadata && e.record.magnet.is_some() {
                         metadata_ids.push(e.id);
-                    } else if s.state == urtorrent::TorrentState::Held {
-                        held_ids.push((s.info_hash, e.id));
                     }
+                    // A complete torrent's download path is cleared when it
+                    // moves on: one still set missed its `TorrentFinished`
+                    // (or its move failed, and this tries again).
                     if s.complete && e.record.download_path.is_some() && !e.moving {
                         finished_ids.push(e.id);
                     }
@@ -365,20 +405,32 @@ impl Daemon {
         for id in metadata_ids {
             self.on_metadata(id).await;
         }
-        for (hash, id) in held_ids {
-            self.finish_hold(hash, id).await;
-        }
         for id in finished_ids {
             self.on_finished(id).await;
-        }
-        for (hash, id) in suffix_ids {
-            self.apply_suffix(hash, id).await;
         }
         for id in preview_ready {
             self.preview_metadata(id).await;
         }
         for (id, err) in preview_err {
             self.preview_failed(id, &err).await;
+        }
+        // One `files` call per torrent: with thousands of torrents that
+        // would hold up the event pump (and lag it again), so it runs
+        // beside it, one pass at a time.
+        if !suffix_ids.is_empty() {
+            let d = self.clone();
+            tokio::spawn(async move {
+                let _one_pass = d.suffix_lock.lock().await;
+                for (hash, id) in suffix_ids {
+                    if d.is_closed() {
+                        return;
+                    }
+                    let current = d.state().torrents.get(&hash).is_some_and(|e| e.id == id);
+                    if current {
+                        d.apply_suffix(hash, id).await;
+                    }
+                }
+            });
         }
     }
 }

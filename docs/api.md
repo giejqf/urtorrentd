@@ -281,6 +281,9 @@ location, a download path reached its save path, a category change),
 With a secret, `X-Urtorrentd-Signature: sha256=<hex>` is the HMAC-SHA256 of
 `<X-Urtorrentd-Timestamp>.<body>`; check it on the raw body. Redirects are
 not followed; no answer, 429 and 5xx are retried after 2 s, 10 s and 60 s.
+A webhook gets at most 4 requests at once, so one that does not answer
+delays only its own deliveries. Past 16 384 deliveries waiting or retrying
+across webhooks, new events are dropped, and the main log says so.
 `GET /webhooks` shows each webhook's last 20 deliveries (since the start).
 
 ## Trackers across torrents

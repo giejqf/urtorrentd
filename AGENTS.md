@@ -288,8 +288,9 @@ The facade re-exports what the daemon needs, including `urtorrent::Torrent::pars
 - **One** task consumes `Session::events()`. It updates caches, feeds the main and peer
   logs (`PeerBanned`), stores magnets' metadata, saves resume data after checks and
   completions, runs event-driven policies (held magnets, download-path moves) and on
-  `Event::Lagged` drops the caches. Other code subscribes to the daemon, not to the
-  engine.
+  `Event::Lagged` drops the caches, then, once the events queued behind the gap are handled,
+  does what the dropped ones would have (metadata to store, completion moves, previews, the
+  suffix in the background). Other code subscribes to the daemon, not to the engine.
 
 ### 4.5 Long operations
 

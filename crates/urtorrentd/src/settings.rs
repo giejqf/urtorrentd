@@ -545,6 +545,24 @@ fn usize_of(n: u32) -> usize {
 }
 
 impl Settings {
+    /// Make stored settings that `validate` came to refuse acceptable again
+    /// (every release reads what the ones before wrote, AGENTS.md 7): a watch
+    /// folder listed a second time with another spelling of its path (`/x/`
+    /// after `/x`; 0.16.0 compared them as written) is dropped. The first
+    /// took every file anyway.
+    pub fn repair(&mut self) {
+        let mut seen: Vec<String> = Vec::new();
+        self.watch_folders
+            .retain(|w| match crate::util::normalize_abs_path(&w.path, "path") {
+                Ok(n) if seen.contains(&n) => false,
+                Ok(n) => {
+                    seen.push(n);
+                    true
+                }
+                Err(_) => true,
+            });
+    }
+
     /// Check values the types cannot express.
     pub fn validate(&self) -> Result<(), String> {
         if self.listen_v4.is_none() && self.listen_v6.is_none() {
@@ -607,8 +625,10 @@ impl Settings {
             s.bounds()?;
             s.zone()?;
         }
-        if !(60..=31_536_000).contains(&self.rss_refresh_interval) {
-            return Err("rss_refresh_interval must be between 60 and 31536000 seconds".into());
+        // No upper bound: stored settings are validated at every start, and
+        // older releases accepted any value (the schedule saturates).
+        if self.rss_refresh_interval < 60 {
+            return Err("rss_refresh_interval must be at least 60 seconds".into());
         }
         if self.rss_fetch_delay > 3600 {
             return Err("rss_fetch_delay must be at most 3600 seconds".into());
@@ -686,9 +706,9 @@ impl Settings {
         if self.api_session_timeout == 0 {
             return Err("api_session_timeout must be at least 1".into());
         }
-        if !(1..=31_536_000).contains(&self.api_ban_duration) {
-            return Err("api_ban_duration must be between 1 and 31536000 seconds".into());
-        }
+        // `api_ban_duration` takes any value: 0 lifts a ban at once, and a
+        // huge one saturates (`Auth::record_failure`). Older releases
+        // accepted both, and a stored value that fails here stops the start.
         Ok(())
     }
 
@@ -965,17 +985,25 @@ mod tests {
             ..Settings::default()
         };
         assert!(s.validate().is_err());
-        for bad_ban in [0, 31_536_001] {
+        // Values older releases stored keep validating: settings are checked
+        // at every start, and a failure there stops the daemon.
+        for ban in [0, 31_536_001, u64::MAX] {
             let s = Settings {
                 save_path: "/srv".into(),
-                api_ban_duration: bad_ban,
+                api_ban_duration: ban,
                 ..Settings::default()
             };
-            assert!(s.validate().is_err(), "api_ban_duration={bad_ban}");
+            assert!(s.validate().is_ok(), "api_ban_duration={ban}");
         }
         let s = Settings {
             save_path: "/srv".into(),
             rss_refresh_interval: 31_536_001,
+            ..Settings::default()
+        };
+        assert!(s.validate().is_ok());
+        let s = Settings {
+            save_path: "/srv".into(),
+            rss_refresh_interval: 59,
             ..Settings::default()
         };
         assert!(s.validate().is_err());
@@ -1097,6 +1125,17 @@ mod tests {
         assert!(check(&|s| s.watch_folders = vec![folder("/w/a"), folder("/w/b")]).is_ok());
         assert!(check(&|s| s.watch_folders = vec![folder("w/a")]).is_err());
         assert!(check(&|s| s.watch_folders = vec![folder("/w/a"), folder("/w/a")]).is_err());
+        assert!(check(&|s| s.watch_folders = vec![folder("/w/a"), folder("/w/a/")]).is_err());
+        // Stored that way by 0.16.0: the start drops the second one.
+        let mut old = Settings {
+            save_path: "/srv".into(),
+            watch_folders: vec![folder("/w/a"), folder("/w/b"), folder("/w/./a/")],
+            ..Settings::default()
+        };
+        old.repair();
+        assert!(old.validate().is_ok());
+        let paths: Vec<&str> = old.watch_folders.iter().map(|w| w.path.as_str()).collect();
+        assert_eq!(paths, ["/w/a", "/w/b"]);
         let mut bad = folder("/w/c");
         bad.options.file_priorities = Some(vec![9]);
         assert!(check(&|s| s.watch_folders = vec![bad.clone()]).is_err());

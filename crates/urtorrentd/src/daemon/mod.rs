@@ -315,6 +315,7 @@ impl Daemon {
         if settings.random_port {
             settings.listen_port = random_port();
         }
+        settings.repair();
         settings.validate().map_err(StartError::Settings)?;
         {
             let (s, v) = (store.clone(), settings.clone());

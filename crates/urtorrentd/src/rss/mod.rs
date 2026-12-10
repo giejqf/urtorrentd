@@ -874,7 +874,18 @@ impl Daemon {
         let mut rules: Vec<(RssRule, Matcher)> = rules
             .into_iter()
             .filter(|r| r.enabled && r.feeds.contains(&feed))
-            .filter_map(|r| Matcher::new(&r).ok().map(|m| (r, m)))
+            .filter_map(|r| match Matcher::new(&r) {
+                Ok(m) => Some((r, m)),
+                // Saved before a limit it now breaks (0.16.0 had none on
+                // the length and terms): say so rather than skip it unseen.
+                Err(e) => {
+                    self.logs.warn(
+                        LogTopic::Rss,
+                        format!("RSS rule {:?} skipped: {e}; edit it", r.name),
+                    );
+                    None
+                }
+            })
             .collect();
         let repacks = self.settings().rss_download_repacks;
         for a in articles {

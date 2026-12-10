@@ -104,15 +104,16 @@ pub(crate) fn forwarded(headers: &HeaderMap, peer: Option<IpAddr>, trusted: &[Ci
         }
     }
     let mut ip = peer;
-    let mut parsed_any = false;
     for e in entries.iter().rev() {
         let Ok(hop) = e.trim().parse::<IpAddr>() else {
-            if !parsed_any {
+            // Still at a trusted proxy (the connection's, or one named to
+            // the right): the client's own entry is what does not parse, so
+            // the client is unknown.
+            if ip.is_some_and(is_trusted) {
                 xff_invalid = true;
             }
             break;
         };
-        parsed_any = true;
         let hop = normalize_ip(hop);
         ip = Some(hop);
         if !is_trusted(hop) {
@@ -613,6 +614,22 @@ mod tests {
         );
         let c = forwarded(&h, ip("10.0.0.1"), &proxy);
         assert!(c.xff_invalid);
+        // Likewise behind a second trusted proxy: the client is not that
+        // proxy's address.
+        h.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("127.0.0.1, garbage, 10.0.0.2"),
+        );
+        let c = forwarded(&h, ip("10.0.0.1"), &proxy);
+        assert!(c.xff_invalid);
+        // A client's garbage left of its own address changes nothing.
+        h.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("garbage, 198.51.100.7, 10.0.0.2"),
+        );
+        let c = forwarded(&h, ip("10.0.0.1"), &proxy);
+        assert!(!c.xff_invalid);
+        assert_eq!(c.ip, ip("198.51.100.7"));
         // Rightmost X-Forwarded-Proto and X-Forwarded-Host win over spoofed left entries.
         h.insert("x-forwarded-proto", HeaderValue::from_static("https, http"));
         h.insert(

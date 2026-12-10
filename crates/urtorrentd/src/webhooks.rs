@@ -30,10 +30,14 @@ use crate::util::{hex, now, random_bytes};
 pub const MAX_WEBHOOKS: usize = 32;
 /// Deliveries remembered per webhook, each with its payload.
 const KEEP_DELIVERIES: usize = 20;
-/// Concurrent background webhook HTTP requests at most.
-const MAX_IN_FLIGHT: usize = 16;
-/// Queued + active background delivery tasks at most.
-const MAX_PENDING: usize = 64;
+/// Requests at once to one webhook, counted while a request runs and not
+/// while a retry waits: a webhook that does not answer holds up its own
+/// deliveries, never another's.
+const MAX_IN_FLIGHT: usize = 4;
+/// Background deliveries at most, waiting or retrying, across webhooks:
+/// room for a bulk action on 10 000 torrents. Past it new events are
+/// dropped, and the main log says so.
+const MAX_PENDING: usize = 16_384;
 /// Waits before the retries.
 const RETRIES: [Duration; 3] = [
     Duration::from_secs(2),
@@ -148,7 +152,8 @@ pub struct Webhooks {
     /// The main log: a delivery that failed for good goes there.
     logs: Arc<Logs>,
     pending: Arc<Semaphore>,
-    in_flight: Arc<Semaphore>,
+    /// Each webhook's request slots ([`MAX_IN_FLIGHT`]).
+    in_flight: Mutex<HashMap<u32, Arc<Semaphore>>>,
     shutdown: watch::Receiver<bool>,
 }
 
@@ -172,7 +177,7 @@ impl Webhooks {
             client,
             logs,
             pending: Arc::new(Semaphore::new(MAX_PENDING)),
-            in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
+            in_flight: Mutex::new(HashMap::new()),
             shutdown,
         })
     }
@@ -314,7 +319,21 @@ impl Webhooks {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&id);
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
         Ok(())
+    }
+
+    /// A webhook's request slots.
+    fn slots(&self, id: u32) -> Arc<Semaphore> {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(id)
+            .or_insert_with(|| Arc::new(Semaphore::new(MAX_IN_FLIGHT)))
+            .clone()
     }
 
     /// A payload for an event, with a fresh delivery id.
@@ -351,16 +370,8 @@ impl Webhooks {
             let payload = payload.clone();
             tokio::spawn(async move {
                 let _pending = pending_permit;
-                let mut shutdown = this.shutdown.clone();
-                let flight = tokio::select! {
-                    p = this.in_flight.clone().acquire_owned() => match p {
-                        Ok(p) => p,
-                        Err(_) => return,
-                    },
-                    _ = shutdown.changed() => return,
-                };
-                let d = this.deliver(&hook, &payload, true).await;
-                drop(flight);
+                let slots = this.slots(hook.id);
+                let d = this.deliver(&hook, &payload, Some(&slots)).await;
                 if d.attempts == 0 {
                     return;
                 }
@@ -383,7 +394,7 @@ impl Webhooks {
             .find(|h| h.id == id)
             .ok_or_else(|| ApiError::not_found(format!("no webhook {id}")))?;
         let payload = Self::payload(WebhookEvent::Test, None, None, None);
-        let d = self.deliver(&hook, &payload, false).await;
+        let d = self.deliver(&hook, &payload, None).await;
         self.remember(id, d.clone(), payload);
         Ok(d)
     }
@@ -410,7 +421,7 @@ impl Webhooks {
             .into_iter()
             .find(|h| h.id == id)
             .ok_or_else(|| ApiError::not_found(format!("no webhook {id}")))?;
-        let mut d = self.deliver(&hook, &payload, false).await;
+        let mut d = self.deliver(&hook, &payload, None).await;
         d.time = now();
         self.remember(id, d.clone(), payload);
         Ok(d)
@@ -453,11 +464,13 @@ impl Webhooks {
         list.truncate(KEEP_DELIVERIES);
     }
 
+    /// Deliver `p` to `hook`: in the background (`slots`, the webhook's
+    /// request slots) with retries, else once and now.
     async fn deliver(
         &self,
         hook: &StoredWebhook,
         p: &WebhookPayload,
-        retry: bool,
+        slots: Option<&Semaphore>,
     ) -> WebhookDelivery {
         let body = serde_json::to_vec(p).unwrap_or_default();
         let event = serde_json::to_value(p.event)
@@ -473,7 +486,7 @@ impl Webhooks {
             error: None,
             attempts: 0,
         };
-        let waits = if retry { &RETRIES[..] } else { &[] };
+        let waits = if slots.is_some() { &RETRIES[..] } else { &[] };
         let mut shutdown = self.shutdown.clone();
         let mut current = hook.clone();
         for attempt in 0..=waits.len() {
@@ -485,15 +498,26 @@ impl Webhooks {
                     () = tokio::time::sleep(waits[attempt - 1]) => {}
                     _ = shutdown.changed() => return out,
                 }
-                // Stop retrying if the webhook was deleted or disabled; use its
-                // latest URL and secret if edited.
-                let Some(fresh) = self.hook_by_id(hook.id) else {
-                    return out;
-                };
-                if !fresh.enabled {
-                    return out;
+            }
+            // A request slot for this attempt alone (not across the waits).
+            let _slot = match slots {
+                Some(s) => tokio::select! {
+                    slot = s.acquire() => match slot {
+                        Ok(slot) => Some(slot),
+                        Err(_) => return out,
+                    },
+                    _ = shutdown.changed() => return out,
+                },
+                None => None,
+            };
+            // In the background, after a wait (a retry's, or for the slot):
+            // stop if the webhook was deleted or turned off, and use its
+            // latest URL and secret.
+            if slots.is_some() {
+                match self.hook_by_id(hook.id) {
+                    Some(fresh) if fresh.enabled => current = fresh,
+                    _ => return out,
                 }
-                current = fresh;
             }
             out.attempts += 1;
             let ts = now();
