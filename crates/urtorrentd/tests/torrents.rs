@@ -1273,3 +1273,94 @@ async fn held_magnets_respect_queue_after_layout_release() {
     seeder.stop().await;
     leecher.stop().await;
 }
+
+/// Removing a torrent waits until its trackers hear `stopped`, which a
+/// tracker that does not answer makes seconds. Lists, other deletes and adds
+/// do not wait for it; an add of the same torrent does, and its row outlives
+/// the removal.
+#[tokio::test]
+async fn a_slow_removal_holds_up_nothing_else() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    // A UDP tracker that never answers.
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let tracker = format!("udp://{}/announce", silent.local_addr().unwrap());
+    let t = TestDaemon::start(105, |_| {}).await;
+    let slow = fixture(
+        "slow",
+        &[("slow", 64 * 1024)],
+        16 * 1024,
+        Some(&tracker),
+        false,
+        61,
+    );
+    let quick = fixture("quick", &[("quick", 64 * 1024)], 16 * 1024, None, false, 62);
+    let later = fixture("later", &[("later", 64 * 1024)], 16 * 1024, None, false, 63);
+    let a = t.add(&slow, json!({})).await;
+    let b = t.add(&quick, json!({"stopped": true})).await;
+    t.wait_for(&a, "downloading", 10, |v| v["state"] == "downloading")
+        .await;
+
+    let a_done = AtomicBool::new(false);
+    let delete_a = async {
+        let (s, v) = t
+            .post("/api/v1/torrents/delete", json!({"hashes": [a.clone()]}))
+            .await;
+        a_done.store(true, Ordering::SeqCst);
+        (s, v)
+    };
+    let meanwhile = async {
+        // Out of the list as soon as its removal starts.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let list = t.get("/api/v1/torrents").await;
+            if !list.as_array().unwrap().iter().any(|r| r["hash"] == a) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{a} still listed: {list}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let pending = !a_done.load(Ordering::SeqCst);
+        // Another delete and an add go on while the engine removes it.
+        let started = Instant::now();
+        let (s, v) = t
+            .post("/api/v1/torrents/delete", json!({"hashes": [b.clone()]}))
+            .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["applied"], json!([b]), "{v}");
+        t.add(&later, json!({"stopped": true})).await;
+        let others = started.elapsed();
+        // The same torrent again waits for the removal, then is added.
+        t.add(&slow, json!({"stopped": true})).await;
+        (pending, others)
+    };
+    let started = Instant::now();
+    let ((s, v), (pending, others)) = tokio::join!(delete_a, meanwhile);
+    let removal = started.elapsed();
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["applied"], json!([a]), "{v}");
+    assert!(
+        others < Duration::from_secs(2),
+        "a delete and an add took {others:?} beside a removal of {removal:?}"
+    );
+    // Else this test checks nothing: the silent tracker no longer holds a
+    // removal up (an engine that stopped waiting for it, say).
+    assert!(pending, "the removal was over before the list was read");
+
+    // The torrent added again, not its old row, is what a restart finds.
+    let dir = t.stop().await;
+    let t = TestDaemon::start_in(dir, 105, None).await;
+    let list = t.get("/api/v1/torrents").await;
+    let mut names: Vec<&str> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["name"].as_str().unwrap())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["later", "slow"], "{list}");
+    assert_eq!(t.torrent(&a).await["state"], "stopped");
+    t.stop().await;
+    drop(silent);
+}

@@ -300,6 +300,12 @@ accepted. The operation runs as a tracked background task. Its progress shows in
 torrent's state (`checking`, `moving`) and its failure goes to the main log.
 (`set_file_priorities` runs synchronously before answering `204`.)
 
+`remove_torrent(_with_files)` resolves once trackers have heard `stopped`: seconds when
+one does not answer. The torrent leaves the registry at once, under the ops lock, and a
+task does the engine's part, then deletes the row (`begin_remove`). A bulk delete runs
+those tasks side by side and answers when they are done; an add of the same hash and a
+shutdown wait for them.
+
 ### 4.6 Incremental sync
 
 Polling clients need what `sync/maindata` and `sync/torrentPeers` give qBittorrent's: a

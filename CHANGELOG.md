@@ -39,6 +39,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   through the API, say) no longer shows as an unsaved change on Settings ›
   Speed, and saving no longer rounds it: kB/s fields keep three decimals,
   so every byte count reads back as itself.
+- Deleting torrents no longer holds up the daemon. A removal waits until the
+  torrent's trackers hear `stopped`, seconds when one does not answer, and
+  the daemon used to wait under a lock that adds and other deletes need,
+  one torrent after another (a share-limit removal held up the periodic
+  work too). The torrents of a delete now leave the list at once and are
+  removed side by side; only an add of a torrent being removed waits for
+  it. A torrent whose files could not all be deleted is removed and
+  reported as failed, instead of staying listed without being in the
+  engine.
 - A stopped torrent no longer shows the rate it had when it stopped, an ETA
   from it, or counts as active: urtorrent 0.14.3 zeroes a stopped torrent's
   rates.

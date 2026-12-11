@@ -332,7 +332,7 @@ impl Daemon {
         mut p: Parsed,
         o: &AddOptions,
     ) -> ApiResult<AddedTorrent> {
-        let _ops = self.ops.lock().await;
+        let _ops = self.ops_after_removal(&p.hash).await;
         let hash_hex = hex(&p.hash);
         // A preview of this torrent: its metadata saves a second fetch.
         if let Some(bytes) = self.take_preview(&p.hash).await

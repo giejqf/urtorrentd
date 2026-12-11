@@ -207,6 +207,9 @@ pub(crate) struct State {
     /// The peers of the torrents moving data, as last sampled (unix
     /// seconds); `None` before the first sample.
     pub live_peers: Option<(u64, Vec<crate::model::TorrentPeer>)>,
+    /// Torrents out of the registry that the engine is still removing
+    /// (`Daemon::begin_remove`): their rows are deleted once it is done.
+    pub removing: HashSet<InfoHash>,
 }
 
 /// Torrents found by a bulk selection, and the hashes not found.
@@ -220,7 +223,11 @@ pub struct Daemon {
     pub(crate) logs: Arc<Logs>,
     pub(crate) state: Mutex<State>,
     /// Serializes operations that change the registry or settings across awaits.
+    /// A removal holds it only to take the torrent out of the registry, not
+    /// while the engine stops it (`Daemon::begin_remove`).
     pub(crate) ops: tokio::sync::Mutex<()>,
+    /// Told when a removal is done (`State::removing` lost a hash).
+    pub(crate) removed: tokio::sync::Notify,
     /// Serializes record writes, so the newest record always lands last.
     pub(crate) persist_lock: tokio::sync::Mutex<()>,
     /// The settings the engine was built with (for restart-only fields).
@@ -379,8 +386,10 @@ impl Daemon {
                 base_totals: totals,
                 previews: HashMap::new(),
                 scheduled: None,
+                removing: HashSet::new(),
             }),
             ops: tokio::sync::Mutex::new(()),
+            removed: tokio::sync::Notify::new(),
             persist_lock: tokio::sync::Mutex::new(()),
             running: settings,
             started_at: now(),
@@ -857,6 +866,9 @@ impl Daemon {
         }
         let _ = self.shutdown_requested.send_replace(true);
         let _ops = self.ops.lock().await;
+        // Removals under way end first, so that their rows are deleted (none
+        // starts now: that takes the ops lock).
+        self.removal_done(None).await;
         if let Ok(tasks) = self.tasks.lock() {
             for t in tasks.iter() {
                 t.abort();
@@ -896,6 +908,42 @@ impl Daemon {
                 .warn(LogTopic::Daemon, format!("engine shutdown: {e}"));
         }
         self.logs.info(LogTopic::Daemon, "stopped");
+    }
+
+    /// The ops lock, once no removal of `hash` is under way. An add takes it
+    /// so: the engine may still be deleting an earlier torrent's files, and
+    /// that torrent's row goes when it is done.
+    pub(crate) async fn ops_after_removal(
+        &self,
+        hash: &InfoHash,
+    ) -> tokio::sync::MutexGuard<'_, ()> {
+        loop {
+            let ops = self.ops.lock().await;
+            if !self.state().removing.contains(hash) {
+                return ops;
+            }
+            drop(ops);
+            self.removal_done(Some(hash)).await;
+        }
+    }
+
+    /// Wait until no removal of `hash` (of any torrent: `None`) is under way.
+    pub(crate) async fn removal_done(&self, hash: Option<&InfoHash>) {
+        loop {
+            // Asked for before looking: `notify_waiters` reaches it from now.
+            let removed = self.removed.notified();
+            {
+                let st = self.state();
+                let under_way = match hash {
+                    Some(h) => st.removing.contains(h),
+                    None => !st.removing.is_empty(),
+                };
+                if !under_way {
+                    return;
+                }
+            }
+            removed.await;
+        }
     }
 
     /// Change a torrent's record in memory; [`Daemon::flush_records`] writes
@@ -1104,6 +1152,39 @@ impl Daemon {
             }
         }
         self.flush_records().await?;
+        Ok(out)
+    }
+
+    /// Remove the selected torrents and report per torrent. Each leaves the
+    /// registry in turn, then the engine removes them side by side: one
+    /// whose trackers do not answer `stopped` holds up no other.
+    pub(crate) async fn remove_bulk(
+        self: &Arc<Self>,
+        hashes: &Hashes,
+        with_files: bool,
+    ) -> ApiResult<BulkResult> {
+        let (found, not_found) = self.select(hashes)?;
+        let mut out = BulkResult {
+            not_found,
+            ..BulkResult::default()
+        };
+        let mut started = Vec::with_capacity(found.len());
+        for (h, id) in found {
+            started.push((h, self.begin_remove(h, id, with_files).await));
+        }
+        for (h, removal) in started {
+            let r = match removal {
+                Ok(removal) => ops::removed(removal).await,
+                Err(e) => Err(e),
+            };
+            match r {
+                Ok(()) => out.applied.push(hex(&h)),
+                Err(e) => out.failed.push(BulkFailure {
+                    hash: hex(&h),
+                    error: e.detail(),
+                }),
+            }
+        }
         Ok(out)
     }
 }

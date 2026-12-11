@@ -86,7 +86,7 @@ impl Daemon {
         let p: Parsed = self.resolve_url(&req.source, req.cookie.as_deref()).await?;
         let hash = p.hash;
         {
-            let _ops = self.ops.lock().await;
+            let _ops = self.ops_after_removal(&hash).await;
             if self.state().torrents.contains_key(&hash) {
                 return Err(ApiError::new(
                     StatusCode::CONFLICT,

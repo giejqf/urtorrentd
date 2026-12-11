@@ -226,10 +226,7 @@ pub(crate) async fn delete_torrents(
     State(d): State<Arc<Daemon>>,
     Json(req): Json<DeleteRequest>,
 ) -> ApiResult<Json<BulkResult>> {
-    let files = req.delete_files;
-    Ok(Json(
-        d.bulk(&req.hashes, |h, id| d.remove(h, id, files)).await?,
-    ))
+    Ok(Json(d.remove_bulk(&req.hashes, req.delete_files).await?))
 }
 
 /// Move torrents in the queue.

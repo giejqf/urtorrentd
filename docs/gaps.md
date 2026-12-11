@@ -106,6 +106,10 @@ Nothing blocks a planned feature now.
 
 ## Behaviour worth knowing (not gaps)
 
+- `remove_torrent` resolves once the torrent's trackers have heard
+  `stopped` (seconds when one does not answer) and, since 0.14.4, once a
+  stop already under way has ended. The daemon waits for it outside its
+  locks, removals side by side (AGENTS.md section 4.5).
 - A magnet held when its metadata arrives stops the way qBittorrent's "stop
   condition: metadata received" does: trackers hear `stopped`, peers are
   dropped (urtorrent docs/quirks.md Q29). The daemon holds a magnet only when

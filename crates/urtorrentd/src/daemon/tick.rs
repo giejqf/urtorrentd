@@ -364,13 +364,9 @@ impl Daemon {
         }
         for (hash, id, action, why) in hits {
             let name = self.name_of(&hash);
-            let r = match action {
-                ShareLimitAction::Stop => self.stop_torrent(hash, id).await,
-                ShareLimitAction::Remove => self.remove(hash, id, false).await,
-                ShareLimitAction::RemoveWithFiles => self.remove(hash, id, true).await,
-            };
-            match r {
-                Ok(()) => self.logs.info_on(
+            let d = self.clone();
+            let report = move |r: crate::error::ApiResult<()>| match r {
+                Ok(()) => d.logs.info_on(
                     LogTopic::Torrents,
                     &hash,
                     format!(
@@ -382,11 +378,27 @@ impl Daemon {
                         }
                     ),
                 ),
-                Err(e) => self.logs.warn_on(
+                Err(e) => d.logs.warn_on(
                     LogTopic::Torrents,
                     &hash,
                     format!("share limit action on {name}: {e}"),
                 ),
+            };
+            match action {
+                ShareLimitAction::Stop => report(self.stop_torrent(hash, id).await),
+                ShareLimitAction::Remove | ShareLimitAction::RemoveWithFiles => {
+                    let files = action == ShareLimitAction::RemoveWithFiles;
+                    // The tick goes on: the engine's part of a removal can
+                    // take seconds (`begin_remove`).
+                    match self.begin_remove(hash, id, files).await {
+                        Ok(removal) => {
+                            tokio::spawn(async move {
+                                report(super::ops::removed(removal).await);
+                            });
+                        }
+                        Err(e) => report(Err(e)),
+                    }
+                }
             }
         }
     }

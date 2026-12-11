@@ -26,6 +26,30 @@ fn usize_of(n: u32) -> usize {
     usize::try_from(n).unwrap_or(usize::MAX)
 }
 
+/// A removal under way (`Daemon::begin_remove`): its outcome.
+pub(crate) type Removal = tokio::task::JoinHandle<ApiResult<()>>;
+
+/// How a removal ended.
+pub(crate) async fn removed(removal: Removal) -> ApiResult<()> {
+    removal
+        .await
+        .unwrap_or_else(|e| Err(ApiError::internal(format!("the removal stopped: {e}"))))
+}
+
+/// Holds a hash in `State::removing` until the removal is done, however
+/// its task ends, then tells whoever waits for it.
+struct Removing {
+    d: Arc<Daemon>,
+    hash: InfoHash,
+}
+
+impl Drop for Removing {
+    fn drop(&mut self) {
+        self.d.state().removing.remove(&self.hash);
+        self.d.removed.notify_waiters();
+    }
+}
+
 /// Parse `ip`, `ip:port` or `[ipv6]:port` down to the address.
 pub(crate) fn parse_peer_ip(s: &str) -> Option<IpAddr> {
     let s = s.trim();
@@ -146,58 +170,130 @@ impl Daemon {
         Ok(())
     }
 
-    /// Remove a torrent (and its content), then everything the daemon kept.
-    pub(crate) async fn remove(
-        &self,
+    /// Start removing a torrent (and its content), then everything the
+    /// daemon kept; [`removed`] says how it ended. It leaves the registry at
+    /// once (lists, bulk selections and the tick no longer see it), and the
+    /// returned task does the rest. Only that first step holds the ops lock:
+    /// the engine's part can take seconds, since trackers hear `stopped`
+    /// first (and urtorrent 0.14.4 also lets a stop already under way end).
+    /// An add of the same torrent waits for the task
+    /// (`Daemon::ops_after_removal`), and so does a shutdown.
+    pub(crate) async fn begin_remove(
+        self: &Arc<Self>,
         hash: InfoHash,
         id: TorrentId,
         with_files: bool,
-    ) -> ApiResult<()> {
+    ) -> ApiResult<Removal> {
         let _ops = self.ops.lock().await;
         let summary = self.hook_summary(hash, TimelineKind::Removed).await;
         // Its name for the history, which may not have it yet (removed right
         // after it was added).
         let listed = self.session.status(id).await.ok().map(|s| s.name);
+        // No await from here to the spawn: a request dropped meanwhile
+        // leaves the torrent either untouched or with the task.
+        let entry = {
+            let mut st = self.state();
+            match st.torrents.remove(&hash) {
+                Some(e) if e.id == id => {
+                    st.by_id.remove(&id);
+                    st.removing.insert(hash);
+                    e
+                }
+                // Removed meanwhile, and maybe added again.
+                other => {
+                    if let Some(e) = other {
+                        st.torrents.insert(hash, e);
+                    }
+                    return Err(ApiError::torrent_not_found(&hex(&hash)));
+                }
+            }
+        };
+        let guard = Removing {
+            d: self.clone(),
+            hash,
+        };
+        let d = self.clone();
+        Ok(tokio::spawn(async move {
+            let _guard = guard;
+            d.finish_remove(hash, entry, listed, summary, with_files)
+                .await
+        }))
+    }
+
+    /// The engine's part of a removal, then the daemon's.
+    async fn finish_remove(
+        &self,
+        hash: InfoHash,
+        entry: super::Entry,
+        listed: Option<String>,
+        summary: Option<model::TorrentSummary>,
+        with_files: bool,
+    ) -> ApiResult<()> {
+        let id = entry.id;
         let r = if with_files {
             self.session.remove_torrent_with_files(id).await
         } else {
             self.session.remove_torrent(id).await
         };
-        match r {
-            Ok(()) | Err(urtorrent::Error::NoSuchTorrent) => {}
-            Err(e) => return Err(e.into()),
-        }
-        let name = self.name_of(&hash);
-        {
-            let mut st = self.state();
-            let known = st
-                .torrents
-                .get(&hash)
-                .and_then(|e| e.record.name.clone())
-                .or(listed);
-            st.by_id.remove(&id);
-            st.torrents.remove(&hash);
-            if let Ok(stats) = &self.stats {
-                if let Some(n) = known {
-                    stats.name(hash, &n);
-                }
-                stats.forget(&hash);
+        let failed = match r {
+            Ok(()) | Err(urtorrent::Error::NoSuchTorrent) => None,
+            // Removed, but deleting its files or its resume file failed.
+            Err(e)
+                if matches!(
+                    self.session.status(id).await,
+                    Err(urtorrent::Error::NoSuchTorrent)
+                ) =>
+            {
+                Some(e)
             }
-            self.lifecycle_with(hash, TimelineKind::Removed, None, summary);
+            // Still the engine's, or the engine is shutting down: it stays,
+            // and so does its row (a restart brings it back).
+            Err(e) => {
+                let mut st = self.state();
+                st.by_id.insert(id, hash);
+                st.torrents.insert(hash, entry);
+                return Err(e.into());
+            }
+        };
+        // As `name_of` gives it (the entry is out of the registry).
+        let name = entry
+            .record
+            .name
+            .clone()
+            .or_else(|| entry.name.clone())
+            .unwrap_or_else(|| hex(&hash));
+        let known = entry.record.name.clone().or(listed);
+        if let Ok(stats) = &self.stats {
+            if let Some(n) = known {
+                stats.name(hash, &n);
+            }
+            stats.forget(&hash);
         }
+        self.lifecycle_with(hash, TimelineKind::Removed, None, summary);
         self.forget_files(&hash);
-        let _g = self.persist_lock.lock().await;
-        let (store, h) = (self.store.clone(), hex(&hash));
-        crate::util::blocking(move || store.delete_torrent(&h)).await?;
-        self.logs.info_on(
-            LogTopic::Torrents,
-            &hash,
-            format!(
-                "removed torrent {name}{}",
-                if with_files { " and its files" } else { "" }
-            ),
-        );
-        Ok(())
+        {
+            let _g = self.persist_lock.lock().await;
+            let (store, h) = (self.store.clone(), hex(&hash));
+            crate::util::blocking(move || store.delete_torrent(&h)).await?;
+        }
+        let files = if with_files { " and its files" } else { "" };
+        match failed {
+            None => {
+                self.logs.info_on(
+                    LogTopic::Torrents,
+                    &hash,
+                    format!("removed torrent {name}{files}"),
+                );
+                Ok(())
+            }
+            Some(e) => {
+                let message =
+                    format!("removed torrent {name}, but not all of it could be deleted: {e}");
+                self.logs
+                    .warn_on(LogTopic::Torrents, &hash, message.clone());
+                Err(ApiError::io(message))
+            }
+        }
     }
 
     /// Move in the queue.

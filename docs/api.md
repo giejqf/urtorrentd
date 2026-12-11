@@ -526,7 +526,8 @@ browser sends its `Origin`; a request the checks refuse gets their error.
 | GET, POST | `/previews` | Metadata previews; fetch a magnet's (or URL's) metadata without adding the torrent |
 | GET, DELETE | `/previews/{hash}` | A preview (fetching, ready with the metadata, failed); drop it |
 | GET | `/previews/{hash}/torrent-file` | A ready preview as a `.torrent` |
-| POST | `/torrents/start`, `/stop`, `/force-start`, `/recheck`, `/reannounce`, `/delete` | Bulk lifecycle |
+| POST | `/torrents/start`, `/stop`, `/force-start`, `/recheck`, `/reannounce` | Bulk lifecycle |
+| POST | `/torrents/delete` | Remove torrents (`delete_files`: their content too). They leave the list at once and the engine removes them side by side; the answer waits for every one (trackers hear `stopped` first: seconds when one does not answer). One whose files could not all be deleted is removed and reported in `failed`. Adding a torrent that is being removed waits for the removal |
 | POST | `/torrents/queue` | Move in the queue (top, up, down, bottom) |
 | PUT | `/torrents/{hash}/queue-position` | Put one torrent at a place in the queue (`{"position": 3}`: 0 first, past the end last; the others shift; one re-plan) |
 | POST | `/torrents/download-path` | Move incomplete torrents to a download path, or back |
