@@ -6,7 +6,6 @@ import { QueryClient, QueryClientProvider } from "@tanstack/solid-query";
 import { ErrorBoundary, type ParentComponent } from "solid-js";
 
 import { PageError } from "~/components/page-error";
-import { Toaster } from "~/components/ui/sonner";
 import { AuthProvider } from "~/features/auth/auth";
 import { routes } from "~/routes";
 
@@ -26,7 +25,6 @@ const Root: ParentComponent = (props) => (
     <ErrorBoundary fallback={(error, reset) => <PageError error={error} reset={reset} />}>
       {props.children}
     </ErrorBoundary>
-    <Toaster position="bottom-right" />
   </AuthProvider>
 );
 

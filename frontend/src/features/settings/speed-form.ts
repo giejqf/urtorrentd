@@ -116,10 +116,7 @@ export function diff(saved: Settings, d: SpeedDraft): Diff {
 
   const count = (
     field:
-      | "max_connections"
-      | "max_connections_per_torrent"
-      | "max_uploads"
-      | "max_uploads_per_torrent",
+      "max_connections" | "max_connections_per_torrent" | "max_uploads" | "max_uploads_per_torrent",
     nullable: boolean,
     min = 0,
   ) => {

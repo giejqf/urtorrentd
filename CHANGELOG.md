@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Updated `solid-sonner` from `0.3.2` to `0.3.3` (fixes the `0.3.2` bundler bug
     where toast height measurement was dead-code eliminated so hovering collapsed
     toasts to 0px height and drag-to-dismiss broke).
-  - Toast popups now portal outside `#root`, follow the active light/dark theme,
+  - Toast popups now render outside `#root`, follow the active light/dark theme,
     show a close button, clear the phone bottom bar, use unlayered theme-token CSS
     that beats `solid-sonner`'s injected stylesheet, and never dismiss open
     Kobalte dialogs/popovers/sheets when clicked.

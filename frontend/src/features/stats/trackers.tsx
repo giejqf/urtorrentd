@@ -585,9 +585,7 @@ function Problems(props: {
     try {
       const out = reportBulk(
         "Add trackers",
-        await unwrap(
-          api.POST("/api/v1/torrents/trackers", { body: { hashes, urls: defaults() } }),
-        ),
+        await unwrap(api.POST("/api/v1/torrents/trackers", { body: { hashes, urls: defaults() } })),
       );
       if (out.failed.length === 0 && out.not_found.length === 0) {
         toast.success(`Added ${defaults().length} trackers to ${out.applied.length} torrents`);

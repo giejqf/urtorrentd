@@ -90,7 +90,7 @@ export interface Lane {
   marks: { t: number; kind: Kind }[];
   /** It existed before the range, or before anything was recorded of it. */
   before: boolean;
-  /** When it was removed (its lane ends). */
+  /** When it was removed, unless it was added again since (its lane ends). */
   removed: number | null;
 }
 
@@ -142,6 +142,10 @@ export function lanes(
     const inRange = list.filter((e) => e.t >= from && e.t <= to);
     if (inRange.length === 0) continue;
     const first = list[0];
+    // Only a removal it did not come back from ends the lane: a torrent added
+    // again under the same hash goes on after its new events.
+    const final = list[list.length - 1];
+    const removed = final?.kind === "removed" ? final.t : null;
     const segments: Segment[] = [];
     let state: LaneState | null = null;
     list.forEach((e, i) => {

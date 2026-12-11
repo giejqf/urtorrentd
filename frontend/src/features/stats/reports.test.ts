@@ -165,6 +165,25 @@ describe("the timeline", () => {
     });
   });
 
+  it("goes on drawing a torrent added again after it was removed", () => {
+    const again = [
+      ev(T0, "added", "h4"),
+      ev(T0 + DAY, "removed", "h4"),
+      ev(T0 + 2 * DAY, "added", "h4"),
+    ];
+    const [h4] = lanes(again, T0 - DAY, NOW, () => "seeding");
+    expect(h4?.removed).toBeNull();
+    // Nothing while it was gone, then the state now until the end.
+    expect(h4?.segments).toEqual([
+      { from: T0, to: T0 + DAY, state: "unknown" },
+      { from: T0 + 2 * DAY, to: NOW, state: "seeding" },
+    ]);
+    // Removed for good: the lane ends at the removal.
+    const [gone] = lanes([...again, ev(T0 + 3 * DAY, "removed", "h4")], T0 - DAY, NOW, () => null);
+    expect(gone?.removed).toBe(T0 + 3 * DAY);
+    expect(gone?.segments.at(-1)?.to).toBe(T0 + 3 * DAY);
+  });
+
   it("says what happened, with the state before and the time from adding", () => {
     const ctx = contexts(EVENTS);
     const finished = EVENTS[1];
